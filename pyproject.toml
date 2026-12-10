@@ -8,14 +8,14 @@ name = "any2heliosdb"
 # [tool.hatch.version]) so the wheel metadata and the runtime-reported version can
 # never disagree; the CI release step asserts the built version == the release tag.
 dynamic = ["version"]
-description = "Migrate Oracle / MySQL / PostgreSQL / SQL Server into HeliosDB or stock PostgreSQL — a modern, Python successor to Ora2Pg."
+description = "Zero-JVM, Zero-Kafka migration, validation, and CDC CLI + MCP server for HeliosDB-Nano, HeliosProxy, and PostgreSQL (from Oracle, MySQL, SQL Server, PostgreSQL, and SQLite)."
 readme = "README.md"
 license = { text = "Apache-2.0" }
 requires-python = ">=3.9"
 authors = [{ name = "HeliosDatabase" }]
 keywords = [
-    "oracle", "mysql", "sqlserver", "postgresql", "postgres",
-    "migration", "heliosdb", "ora2pg", "cdc", "etl", "database",
+    "oracle", "mysql", "sqlserver", "postgresql", "sqlite", "postgres",
+    "migration", "heliosdb", "ora2pg", "cdc", "sharding", "mcp", "etl", "database",
 ]
 classifiers = [
     "Development Status :: 4 - Beta",

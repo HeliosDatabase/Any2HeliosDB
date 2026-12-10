@@ -9,19 +9,38 @@ from decimal import Decimal
 import pytest
 
 from any2heliosdb.assess.impact import build_app_impact
+from any2heliosdb.assess.render import render_html, render_text
+from any2heliosdb.assess.report import build_report
+from any2heliosdb.cdc.engine import extract_lag, list_extracts, run_extract, run_replicat
 from any2heliosdb.clone import mask_value, run_clone
-from any2heliosdb.config.model import Options, ProjectConfig, SourceConfig, TargetConfig
-from any2heliosdb.config.store import build_source_adapter, build_type_registry
-from any2heliosdb.constants import SourceDialect, TargetDriverKind
-from any2heliosdb.core.catalog_model import DataTypeKind
+from any2heliosdb.config.model import Options, ProjectConfig, ProxyConfig, SourceConfig, TargetConfig
+from any2heliosdb.config.store import build_source_adapter, build_type_registry, load_config, save_config
+from any2heliosdb.constants import Edition, SourceDialect, TargetDriverKind
+from any2heliosdb.core.catalog_model import (
+    Column,
+    DataType,
+    DataTypeKind,
+    PartitionInfo,
+    PartitionType,
+    Routine,
+    RoutineKind,
+    Schema,
+    Table,
+    TableOptions,
+    Trigger,
+    View,
+)
+from any2heliosdb.core.export import build_ddl
 from any2heliosdb.demo import _DemoTargetDriver, run_demo
 from any2heliosdb.errors import ConfigError
 from any2heliosdb.mcp.auth import Principal, Role
 from any2heliosdb.mcp.tools import build_catalog
+from any2heliosdb.sandbox.ephemeral import split_sql_statements
 from any2heliosdb.sources.base import SourceDsn
 from any2heliosdb.sources.sqlite import SQLiteAdapter
 from any2heliosdb.target.base import TargetDsn
 from any2heliosdb.typemap.defaults import map_sqlite_type
+from any2heliosdb.typemap.registry import TypeRegistry
 from any2heliosdb.validate.diff import (
     render_diff_json,
     render_diff_junit,
@@ -116,9 +135,19 @@ def test_run_demo_end_to_end_and_artifacts(tmp_path):
     res = run_demo(work_dir=str(wdir), keep=True)
     assert res["ok"] is True
     assert res["tables"] == 4
-    assert res["total_rows"] == 314
+    assert res["initial_rows"] == 314
+    assert res["total_rows"] == 317
+    assert res["cdc"]["mode"] == "sqlite_diff"
+    assert res["cdc"]["captured"] == 6
+    assert res["cdc"]["applied"] == 6
+    assert len(res["steps"]) == 5
     assert res["elapsed_sec"] < 15.0
-    assert res["validation"] == {"test": True, "test_count": True, "test_data": True}
+    assert res["validation"] == {
+        "test": True,
+        "test_count": True,
+        "test_data": True,
+        "diff": True,
+    }
     assert (wdir / "migration_output" / "report.html").is_file()
     assert (wdir / "migration_output" / "schema.sql").is_file()
     assert (wdir / "migration_output" / "proxy.toml").is_file()
@@ -185,6 +214,19 @@ def test_diff_detects_missing_extra_changed_and_emits_repair_sql(tmp_path, monke
     junit_xml = render_diff_junit(drifted)
     root = ET.fromstring(junit_xml)
     assert root.attrib["failures"] == "1"
+
+    # Execute generated repair SQL against the drifted target and re-verify zero drift.
+    repair_drv = _DemoTargetDriver(TargetDsn(dbname=tgt_db))
+    repair_drv.connect()
+    try:
+        for stmt in split_sql_statements(drifted.repair_sql):
+            repair_drv.execute(stmt)
+    finally:
+        repair_drv.close()
+
+    healed = run_diff(cfg, sample_rows=0, emit_repair_sql=True)
+    assert healed.passed is True
+    assert healed.repair_sql == ""
 
 
 def test_clone_referential_subset_and_deterministic_pii_masking(tmp_path, monkeypatch):
@@ -260,3 +302,116 @@ def test_app_impact_and_new_mcp_tools(tmp_path):
     actions = reg_compact.call(Principal(role=Role.ADMIN, token_id="t"), "a2h_list_actions", {})
     names = {a["action"] for a in actions["actions"]}
     assert {"sharding_plan", "app_impact", "diff", "clone", "cutover"}.issubset(names)
+
+
+def test_sqlite_snapshot_cdc_extract_and_replicat_cycle(tmp_path, monkeypatch):
+    src_db = str(tmp_path / "cdc_src.sqlite")
+    tgt_db = str(tmp_path / "cdc_tgt.sqlite")
+    _make_sample_sqlite(src_db)
+
+    cfg = ProjectConfig(
+        source=SourceConfig(dialect=SourceDialect.SQLITE, host="local", port=0, database=src_db),
+        target=TargetConfig(driver=TargetDriverKind.PSYCOPG, dbname=tgt_db),
+        options=Options(output_dir=str(tmp_path / "cdc_out"), drop_existing=True, prefer_copy=False),
+    )
+
+    from any2heliosdb.core.orchestrator import migrate as run_migrate
+
+    src = SQLiteAdapter(cfg.source.to_dsn())
+    tgt = _DemoTargetDriver(TargetDsn(dbname=tgt_db))
+    src.connect()
+    tgt.connect()
+    try:
+        run_migrate(src, tgt, drop_existing=True, prefer_copy=False)
+    finally:
+        src.close()
+        tgt.close()
+
+    monkeypatch.setattr(
+        "any2heliosdb.config.store.build_target_driver",
+        lambda c: _DemoTargetDriver(TargetDsn(dbname=c.target.dbname)),
+    )
+
+    # Initial baseline extract + idempotent replicat
+    ext1 = run_extract(cfg, "s1")
+    assert ext1["mode"] == "sqlite_diff"
+    assert ext1["captured"] == 5
+    rep1 = run_replicat(cfg, "s1")
+    assert rep1["applied"] == 5
+
+    # Live source mutations: child-before-parent delete, parent-before-child insert, update
+    conn = sqlite3.connect(src_db)
+    conn.execute("PRAGMA foreign_keys = ON")
+    conn.execute("DELETE FROM employees WHERE emp_id = 30")
+    conn.execute("DELETE FROM departments WHERE dept_id = 2")
+    conn.execute("INSERT INTO departments VALUES (3, 'Platform', 1)")
+    conn.execute(
+        "INSERT INTO employees VALUES "
+        "(40, 3, 'Dan Ng', 'dan@example.com', '130000.00', '2026-04-01', '2026-04-01 09:00:00', NULL)"
+    )
+    conn.execute("UPDATE employees SET salary = '135000.50' WHERE emp_id = 10")
+    conn.commit()
+    conn.close()
+
+    exts = list_extracts(cfg)
+    assert len(exts) == 1
+    lag = extract_lag(cfg, exts[0])
+    assert lag is not None and lag["mode"] == "sqlite_diff" and lag["pending_changes"] == 5
+
+    ext2 = run_extract(cfg, "s1")
+    assert ext2["captured"] == 5
+    rep2 = run_replicat(cfg, "s1")
+    assert rep2["applied"] == 5
+
+    diff_after = run_diff(cfg, sample_rows=0)
+    assert diff_after.passed is True
+
+
+def test_tco_scorecard_flags_capability_hydration_and_config_roundtrip(tmp_path):
+    schema = Schema(
+        name="sales",
+        tables=[
+            Table(
+                name="events",
+                columns=[
+                    Column("id", DataType.of(DataTypeKind.UUID), default="SYS_GUID()", nullable=False),
+                    Column("payload", DataType(DataTypeKind.CUSTOM, custom="SYS.ANYDATA"), source_type="SYS.ANYDATA"),
+                ],
+                options=TableOptions(partition=PartitionInfo(PartitionType.RANGE, ["id"])),
+            )
+        ],
+        routines=[Routine(name="sync_all", kind=RoutineKind.PROCEDURE, body="BEGIN NULL; END;")],
+        triggers=[Trigger(name="tr_evt", table="events", timing="AFTER", events=["INSERT"], body="BEGIN NULL; END;")],
+        mviews=[View(name="mv_daily", definition="SELECT count(*) FROM events", materialized=True)],
+    )
+    reg = TypeRegistry(SourceDialect.ORACLE)
+    rep = build_report(schema, reg, edition=Edition.NANO)
+    assert len(rep.table_readiness) == 1
+    assert rep.table_readiness[0]["partitioned"] is True
+    assert rep.table_readiness[0]["triggers"] == 1
+    assert rep.table_readiness[0]["readiness_pct"] < 100.0
+    flag_names = {f["feature"] for f in rep.licensing_flags}
+    assert {"Table Partitioning", "Materialized Views", "Procedural Routines / Packages", "Database Triggers"}.issubset(flag_names)
+
+    html = render_html(rep)
+    txt = render_text(rep)
+    assert "Per-Table Migration Readiness" in html
+    assert "Enterprise Licensing" in html
+    assert "Per-table readiness" in txt
+    assert "Enterprise & lock-in complexity flags" in txt
+
+    # Offline capability hydration passes uuidv7 preference through a2h export
+    cfg = ProjectConfig(
+        source=SourceConfig(dialect=SourceDialect.POSTGRESQL, database="db"),
+        target=TargetConfig(driver=TargetDriverKind.PSYCOPG),
+        proxy=ProxyConfig(max_lag_seconds=30),
+        capability={"target_edition": "nano", "uuidv7": True, "gen_random_uuid": False},
+    )
+    ddl_sql = build_ddl(cfg, schema)
+    assert "DEFAULT uuidv7()" in ddl_sql
+
+    cfg_file = tmp_path / "config.toml"
+    save_config(cfg, str(cfg_file))
+    reloaded = load_config(str(cfg_file))
+    assert reloaded.proxy.max_lag_seconds == 30
+    assert reloaded.capability["uuidv7"] is True

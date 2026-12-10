@@ -43,6 +43,10 @@ def smoke_test(cfg: ProjectConfig) -> Dict[str, object]:
         report["copy_from_stdin"] = caps.copy_from_stdin
         report["copy_binary"] = getattr(caps, "copy_binary", False)
         report["batch_upsert"] = getattr(caps, "batch_upsert", False)
+        report["uuidv7"] = getattr(caps, "uuidv7", False)
+        report["gen_random_uuid"] = getattr(caps, "gen_random_uuid", True)
+        report["database_branches"] = getattr(caps, "database_branches", False)
+        report["json_table"] = getattr(caps, "json_table", False)
         report["enforces_check"] = caps.enforces_check
         report["enforces_fk"] = caps.enforces_fk
         # NULL vs empty-string fidelity round-trip
@@ -152,8 +156,20 @@ def run_wizard(config_path: str = "config.toml") -> None:
                 mark = " [green]OK[/green]"
             console.print("  {:22} {}{}".format(k, v, mark))
         cfg.capability = {
-            k: v for k, v in report.items()
-            if k.startswith(("copy", "batch_", "enforces", "target_edition"))
+            k: v
+            for k, v in report.items()
+            if k.startswith(
+                (
+                    "copy",
+                    "batch_",
+                    "enforces",
+                    "target_edition",
+                    "uuidv7",
+                    "gen_random_uuid",
+                    "database_branches",
+                    "json_table",
+                )
+            )
         }
 
     save_config(cfg, config_path)

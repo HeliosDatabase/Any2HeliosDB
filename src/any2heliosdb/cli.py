@@ -186,7 +186,10 @@ def assess(
                 f.write(text)
             console.print("wrote {}".format(output))
         else:
-            console.print(text)
+            if fmt == "text":
+                console.print(text)
+            else:
+                typer.echo(text)
         if app_impact:
             from .assess.impact import build_app_impact
 
@@ -262,7 +265,8 @@ def migrate(
     config: str = CONFIG_OPT,
     sandbox_branch: Optional[str] = typer.Option(None, "--sandbox-branch", help="Rehearse migration inside an isolated HeliosDB CoW branch."),
     branch_ttl: str = typer.Option("1h", "--branch-ttl", help="Expiring branch lifetime (e.g. '30m', '1h') for --sandbox-branch."),
-    drop_branch: bool = typer.Option(False, "--drop-branch", help="Drop --sandbox-branch automatically when complete."),
+    drop_branch: bool = typer.Option(False, "--drop-branch/--keep-branch", help="Drop --sandbox-branch automatically when complete (default: keep until TTL)."),
+    auto_drop: bool = typer.Option(False, "--auto-drop", hidden=True, help="Alias for --drop-branch."),
     ai_rewrite: bool = typer.Option(False, "--ai-rewrite", help="Translate & sandbox-verify stored routines/triggers via [llm]."),
 ) -> None:
     """Run a full schema+data migration end to end (the primary command)."""
@@ -275,7 +279,12 @@ def migrate(
 
     cfg = load_config(config)
     ctx = (
-        sandbox_branch_session(cfg, sandbox_branch, ttl=branch_ttl, drop_branch=drop_branch)
+        sandbox_branch_session(
+            cfg,
+            sandbox_branch,
+            ttl=branch_ttl,
+            drop_branch=bool(drop_branch or auto_drop),
+        )
         if sandbox_branch
         else nullcontext((cfg, None))
     )
@@ -499,7 +508,10 @@ def diff(
             f.write(rendered)
         console.print("wrote {}".format(output))
     else:
-        console.print(rendered)
+        if fmt == "text":
+            console.print(rendered)
+        else:
+            typer.echo(rendered)
     if emit_repair_sql and rep.repair_sql:
         with open(emit_repair_sql, "w") as rf:
             rf.write(rep.repair_sql)
@@ -513,7 +525,7 @@ def clone(
     target_nano: Optional[str] = typer.Option(None, "--target-nano", help="Override target to write an embedded .nano capsule at this path."),
     where: Optional[List[str]] = typer.Option(None, "--where", help="Repeatable table=SQL_WHERE filter expressions."),
     limit: Optional[int] = typer.Option(None, "--limit", help="Max rows per table."),
-    sample_pct: Optional[float] = typer.Option(None, "--sample-pct", help="Deterministic percentage of rows (0..100)."),
+    sample_pct: Optional[float] = typer.Option(None, "--sample-pct", "--sample", help="Deterministic percentage of rows (0..100)."),
     mask: Optional[List[str]] = typer.Option(None, "--mask", help="Repeatable table.column=strategy (email|name|redact|sha256|null|random_int)."),
     seed: str = typer.Option("a2h-clone", "--seed", help="Deterministic seed for PII hashing/sampling."),
 ) -> None:
@@ -566,7 +578,7 @@ def app_impact_cmd(
                 f.write(payload)
             console.print("wrote {}".format(output))
         else:
-            console.print(payload)
+            typer.echo(payload)
     finally:
         src.close()
 
@@ -595,7 +607,7 @@ def cutover(
         dry_run=dry_run,
     )
     if as_json:
-        console.print(json.dumps(asdict(rep), indent=2, default=str))
+        typer.echo(json.dumps(asdict(rep), indent=2, default=str))
     else:
         badge = "[green]CUTOVER PASS[/green]" if rep.ok else "[red]CUTOVER FAILED[/red]"
         console.print(
@@ -620,15 +632,33 @@ def demo(
 
     res = run_demo(target_url=target_dsn, work_dir=work_dir, keep=keep)
     if as_json:
-        console.print(json.dumps(res, indent=2))
+        typer.echo(json.dumps(res, indent=2))
     else:
         badge = "[green]DEMO PASS[/green]" if res["ok"] else "[red]DEMO FAIL[/red]"
+        tbl_view = RichTable(title="Any2HeliosDB Live Migration & CDC Showcase ({})".format(res["target_mode"]))
+        tbl_view.add_column("Step", style="bold")
+        tbl_view.add_column("Status")
+        tbl_view.add_column("Detail")
+        tbl_view.add_column("Time (ms)", justify="right")
+        for st in res.get("steps", []):
+            status = "[green]PASS[/green]" if st.get("ok") else "[red]FAIL[/red]"
+            tbl_view.add_row(str(st.get("step")), status, str(st.get("detail")), str(st.get("ms")))
+        console.print(tbl_view)
         console.print(
-            "{} mode={} elapsed={}s tables={} rows={} readiness={}%".format(
-                badge, res["target_mode"], res["elapsed_sec"], res["tables"], res["total_rows"], res["readiness_pct"]
+            "{} elapsed={}s tables={} initial_rows={} final_rows={} readiness={}%".format(
+                badge,
+                res["elapsed_sec"],
+                res["tables"],
+                res.get("initial_rows", res["total_rows"]),
+                res["total_rows"],
+                res["readiness_pct"],
             )
         )
-        console.print("  validation: test={test} test-count={test_count} test-data={test_data}".format(**res["validation"]))
+        console.print(
+            "  validation: test={test} test-count={test_count} test-data={test_data} diff={diff}".format(
+                **res["validation"]
+            )
+        )
         for tbl, n in res["rows"].items():
             console.print("  {} -> {}".format(tbl, n))
     raise typer.Exit(0 if res["ok"] else 1)
@@ -682,6 +712,8 @@ def extract(name: str = typer.Argument(..., help="Extract (capture process) name
     r = run_extract(cfg, name, refresh_tables=refresh_tables)
     if r.get("mode") == "binlog":
         label = "binlog since {}".format(r["since"])
+    elif r.get("mode") == "sqlite_diff":
+        label = "full snapshot" if r["since"] == 0 else "sqlite diff since cycle {}".format(r["since"])
     elif r["since"] == 0:
         label = "full snapshot"
     else:

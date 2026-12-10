@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, List, Optional, Sequence
 from ..assess.estimation import AdaptationResult, build_estimation_review
 from ..core.catalog_model import ParameterMode, Routine, RoutineKind, Schema, Table
 from ..llm.backend import LLMBackend, build_llm_backend, extract_sql_block
-from ..sandbox.ephemeral import EphemeralProceduralSandbox
+from ..sandbox.ephemeral import EphemeralProceduralSandbox, split_sql_statements
 from ..target.base import TargetDriver
 from ..typemap.registry import TypeRegistry
 from .cost import score_routine, to_person_days
@@ -180,7 +180,8 @@ def adapt_procedural_schema(
         if not res.verified or not res.target_sql:
             continue
         try:
-            target.execute(res.target_sql)
+            for stmt in split_sql_statements(res.target_sql):
+                target.execute(stmt)
         except Exception as exc:  # noqa: BLE001
             res.verified = False
             res.last_error = "target deploy failed after sandbox verification: {}".format(exc)

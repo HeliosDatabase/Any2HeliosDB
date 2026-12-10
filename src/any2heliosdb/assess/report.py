@@ -18,7 +18,7 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
 from ..constants import Edition, TargetDriverKind
-from ..core.catalog_model import Schema
+from ..core.catalog_model import DataTypeKind, IndexType, Schema
 from ..plsql.cost import score_routine, to_person_days
 from ..typemap.registry import TypeRegistry
 from .inventory import schema_inventory
@@ -43,6 +43,8 @@ class AssessmentReport:
     gaps: List[Dict[str, Any]] = field(default_factory=list)
     routine_costs: List[Dict[str, Any]] = field(default_factory=list)
     readiness_pct: float = 100.0
+    table_readiness: List[Dict[str, Any]] = field(default_factory=list)
+    licensing_flags: List[Dict[str, Any]] = field(default_factory=list)
     sharding_plan: Optional[Dict[str, Any]] = None
 
 
@@ -158,6 +160,114 @@ def build_report(
         2,
     )
     gaps = _gaps_to_list(gap_report)
+
+    table_readiness: List[Dict[str, Any]] = []
+    total_custom_cols = 0
+    bitmap_indexes = 0
+    for table in schema.tables:
+        custom_cols = 0
+        for column in table.columns:
+            source_type = column.source_type or column.data_type.sql()
+            resolved = registry.resolve(
+                source_type,
+                table=table.name,
+                column=column.name,
+                schema=table.schema,
+            )
+            if resolved.data_type.kind is DataTypeKind.CUSTOM:
+                custom_cols += 1
+        total_custom_cols += custom_cols
+        bitmap_indexes += sum(
+            1 for idx in table.indexes if idx.index_type is IndexType.BITMAP
+        )
+        tbl_triggers = sum(
+            1 for tr in schema.triggers if tr.table.lower() == table.name.lower()
+        )
+        is_part = getattr(table.options, "partition", None) is not None
+        tbl_gap_count = sum(
+            1
+            for g in gaps
+            if str(g.get("object_ref", "")).lower().endswith(table.name.lower())
+        )
+        tbl_pct = round(
+            max(
+                0.0,
+                100.0
+                - 15.0 * custom_cols
+                - 10.0 * tbl_triggers
+                - (10.0 if is_part else 0.0)
+                - 15.0 * tbl_gap_count,
+            ),
+            1,
+        )
+        table_readiness.append(
+            {
+                "table": table.fqn,
+                "columns": len(table.columns),
+                "has_pk": bool(table.primary_key and table.primary_key.columns),
+                "custom_types": custom_cols,
+                "triggers": tbl_triggers,
+                "partitioned": is_part,
+                "readiness_pct": tbl_pct,
+            }
+        )
+
+    licensing_flags: List[Dict[str, Any]] = []
+    if partitioned:
+        licensing_flags.append(
+            {
+                "feature": "Table Partitioning",
+                "count": partitioned,
+                "severity": "medium",
+                "recommendation": "Oracle Partitioning / Enterprise feature -> native declarative PG partitioning or HeliosProxy sharding.",
+            }
+        )
+    if schema.mviews:
+        licensing_flags.append(
+            {
+                "feature": "Materialized Views",
+                "count": len(schema.mviews),
+                "severity": "low",
+                "recommendation": "Materialized views -> review refresh schedule and port to CREATE MATERIALIZED VIEW.",
+            }
+        )
+    if schema.routines:
+        licensing_flags.append(
+            {
+                "feature": "Procedural Routines / Packages",
+                "count": len(schema.routines),
+                "severity": "high" if routine_days_total >= 3.0 else "medium",
+                "recommendation": "Stored procedures/packages -> run `a2h migrate --ai-rewrite` with sandbox verification.",
+            }
+        )
+    if schema.triggers:
+        licensing_flags.append(
+            {
+                "feature": "Database Triggers",
+                "count": len(schema.triggers),
+                "severity": "low",
+                "recommendation": "Triggers -> PL/pgSQL trigger functions + CREATE TRIGGER via `--ai-rewrite`.",
+            }
+        )
+    if bitmap_indexes:
+        licensing_flags.append(
+            {
+                "feature": "Bitmap Indexes",
+                "count": bitmap_indexes,
+                "severity": "low",
+                "recommendation": "Oracle Enterprise bitmap indexes -> B-tree / GIN indexes.",
+            }
+        )
+    if total_custom_cols:
+        licensing_flags.append(
+            {
+                "feature": "Custom / Vendor-Specific Column Types",
+                "count": total_custom_cols,
+                "severity": "high",
+                "recommendation": "Add [data_type] / [modify_type] overrides in config.toml.",
+            }
+        )
+
     total_objs = max(
         1,
         len(schema.tables)
@@ -178,4 +288,6 @@ def build_report(
         gaps=gaps,
         routine_costs=routine_costs,
         readiness_pct=readiness_pct,
+        table_readiness=table_readiness,
+        licensing_flags=licensing_flags,
     )

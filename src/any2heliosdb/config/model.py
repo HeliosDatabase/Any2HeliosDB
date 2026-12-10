@@ -185,6 +185,7 @@ class ProxyConfig:
     admin_token: Optional[str] = None
     hold_ms: int = 5000
     max_lag_bytes: int = 0
+    max_lag_seconds: int = 0
     invalidate_cache: bool = False
     sharded: Optional[bool] = None
 

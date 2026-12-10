@@ -85,6 +85,34 @@ def render_text(report: AssessmentReport) -> str:
             )
     lines.append("")
     lines.append("Estimated migration cost: {} person-days".format(report.cost_person_days))
+    if report.table_readiness:
+        lines.append("")
+        lines.append("Per-table readiness")
+        lines.append("-" * 60)
+        for tr in report.table_readiness:
+            lines.append(
+                "  {:<24} {:>5}%  cols={} pk={} triggers={} part={}".format(
+                    tr.get("table", ""),
+                    tr.get("readiness_pct", 100.0),
+                    tr.get("columns", 0),
+                    "yes" if tr.get("has_pk") else "no",
+                    tr.get("triggers", 0),
+                    "yes" if tr.get("partitioned") else "no",
+                )
+            )
+    if report.licensing_flags:
+        lines.append("")
+        lines.append("Enterprise & lock-in complexity flags ({})".format(len(report.licensing_flags)))
+        lines.append("-" * 60)
+        for lf in report.licensing_flags:
+            lines.append(
+                "  [{}] {} (x{}): {}".format(
+                    lf.get("severity", "info"),
+                    lf.get("feature", ""),
+                    lf.get("count", 0),
+                    lf.get("recommendation", ""),
+                )
+            )
     if report.sharding_plan:
         lines.append("")
         lines.append("Sharding layout ({} shard(s))".format(
@@ -197,6 +225,38 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
 </table>
 {% endif %}
 
+{% if table_readiness %}
+<table>
+  <caption>Per-Table Migration Readiness ({{ table_readiness|length }} tables)</caption>
+  <tr><th>Table</th><th>Columns</th><th>PK</th><th>Triggers</th><th>Partitioned</th><th>Readiness</th></tr>
+  {% for tr in table_readiness %}
+  <tr>
+    <td><code>{{ tr.table }}</code></td>
+    <td>{{ tr.columns }}</td>
+    <td>{{ "yes" if tr.has_pk else "no" }}</td>
+    <td>{{ tr.triggers }}</td>
+    <td>{{ "yes" if tr.partitioned else "no" }}</td>
+    <td><span class="badge">{{ tr.readiness_pct }}%</span></td>
+  </tr>
+  {% endfor %}
+</table>
+{% endif %}
+
+{% if licensing_flags %}
+<table>
+  <caption>Enterprise Licensing &amp; Lock-In Complexity Flags ({{ licensing_flags|length }})</caption>
+  <tr><th>Feature</th><th>Count</th><th>Severity</th><th>Recommendation</th></tr>
+  {% for lf in licensing_flags %}
+  <tr>
+    <td>{{ lf.feature }}</td>
+    <td>{{ lf.count }}</td>
+    <td><span class="badge badge-warn">{{ lf.severity }}</span></td>
+    <td>{{ lf.recommendation }}</td>
+  </tr>
+  {% endfor %}
+</table>
+{% endif %}
+
 {% for table in tables %}
 <table>
   <caption>{{ table.name }} ({{ table.column_count }} columns)</caption>
@@ -260,6 +320,8 @@ def render_html(report: AssessmentReport) -> str:
         cost_person_days=report.cost_person_days,
         counts=inventory.get("counts", {}),
         tables=inventory.get("tables", []),
+        table_readiness=report.table_readiness,
+        licensing_flags=report.licensing_flags,
         routine_costs=report.routine_costs,
         gaps=report.gaps,
         sharding_plan=report.sharding_plan,

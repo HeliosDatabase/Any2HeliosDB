@@ -169,7 +169,7 @@ depends on the source's capture **mode** — it is not a fixed flag:
 | Source | Default | Why |
 |---|---|---|
 | Oracle **SCN-watermark** | **on** | A watermark scan can't *see* deleted rows, so the key-set diff is the only way deletes propagate. |
-| MySQL **binlog**, PostgreSQL **logical** | **off** | These carry explicit `D` events, so reconcile is redundant — and it **races a key-move**: if the source has already moved a PK but the key-move is not yet applied, the diff sees the old key as "surplus" and deletes that row; the later key-move then finds neither old nor new key and inserts a **partial (TOAST-omitting) image**, silently losing the omitted column (no crash). |
+| MySQL **binlog**, PostgreSQL **logical**, SQLite **snapshot-diff** | **off** | These carry explicit `D` events, so reconcile is redundant — and it **races a key-move**: if the source has already moved a PK but the key-move is not yet applied, the diff sees the old key as "surplus" and deletes that row; the later key-move then finds neither old nor new key and inserts a **partial (TOAST-omitting) image**, silently losing the omitted column (no crash). |
 
 Override the default explicitly on either mode:
 
@@ -651,6 +651,13 @@ fully-applied **closed** segments — never the active one, never past the apply
 cursor. The count of removed lines is persisted (`trail.meta`) so the global cursor
 stays valid across a purge. This is a manual verb (no automatic purge), so you
 choose when to reclaim disk.
+
+## Snapshot-diff capture — SQLite (implemented)
+
+For a local **SQLite** source, `cdc/sources/sqlite_snapshot.py` compares current
+primary-keyed rows against an atomically persisted hash state (`<output_dir>/trail/<name>/sqlite_state.json`),
+emitting FK-ordered `I`/`U`/`D` records (`D` child-before-parent, `I`/`U` parent-before-child) with
+monotonic `[watermark, seq]` positions and per-cycle `txn_id` / `txn_end` tags.
 
 ## v2 roadmap
 

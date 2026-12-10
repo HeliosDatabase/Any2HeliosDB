@@ -120,18 +120,35 @@ def run_cutover(
         migration_status=mig_status,
     )
 
-    if extract_name and cfg.proxy.max_lag_bytes > 0 and not force:
+    if extract_name and (cfg.proxy.max_lag_bytes > 0 or cfg.proxy.max_lag_seconds > 0) and not force:
         from ..cdc.engine import extract_lag, list_extracts
 
         matches = [e for e in list_extracts(cfg) if e.name == extract_name]
         if matches:
             lag = extract_lag(cfg, matches[0])
             behind = _extract_bytes_behind(lag)
-            if behind is not None and behind > cfg.proxy.max_lag_bytes:
+            if (
+                cfg.proxy.max_lag_bytes > 0
+                and behind is not None
+                and behind > cfg.proxy.max_lag_bytes
+            ):
                 report.errors.append(
                     "CDC extract {!r} lag ({}) exceeds [proxy] max_lag_bytes ({}); "
                     "wait for drain or pass --force".format(
                         extract_name, behind, cfg.proxy.max_lag_bytes
+                    )
+                )
+                return report
+            sec_behind = lag.get("seconds_behind") if isinstance(lag, dict) else None
+            if (
+                cfg.proxy.max_lag_seconds > 0
+                and isinstance(sec_behind, (int, float))
+                and sec_behind > cfg.proxy.max_lag_seconds
+            ):
+                report.errors.append(
+                    "CDC extract {!r} lag ({}s) exceeds [proxy] max_lag_seconds ({}s); "
+                    "wait for drain or pass --force".format(
+                        extract_name, sec_behind, cfg.proxy.max_lag_seconds
                     )
                 )
                 return report

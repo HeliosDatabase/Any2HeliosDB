@@ -154,6 +154,7 @@ def load_config(path: str) -> ProjectConfig:
         admin_token=prx_d.get("admin_token"),
         hold_ms=int(prx_d.get("hold_ms", 5000)),
         max_lag_bytes=int(prx_d.get("max_lag_bytes", 0)),
+        max_lag_seconds=int(prx_d.get("max_lag_seconds", 0)),
         invalidate_cache=bool(prx_d.get("invalidate_cache", False)),
         sharded=None if "sharded" not in prx_d else bool(prx_d.get("sharded")),
     )

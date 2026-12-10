@@ -1,6 +1,6 @@
 # Any2HeliosDB (`a2h`)
 
-> Modern, Apache-2.0, zero-JVM Python database migration toolkit (Ora2Pg successor) targeting **HeliosDB-Nano (`v5.0.1`)**, **stock PostgreSQL (`14–18`)**, and **MySQL 8** (migrate-back).
+> Modern, Apache-2.0, **Zero-JVM, Zero-Kafka** Python database migration toolkit (Ora2Pg successor) targeting **HeliosDB-Nano (`v5.0.1`)**, **stock PostgreSQL (`14–18`)**, and **MySQL 8** (migrate-back).
 
 ## Package & Entrypoints
 - Package: `any2heliosdb` (`v1.5.0`, Python >= 3.9, Apache-2.0)
@@ -20,7 +20,7 @@
 - `mysql`: MySQL 8 via `PyMySQL`, ROW-binlog CDC (`mysql-replication`)
 - `postgresql`: PostgreSQL 14–18 (or HeliosDB-Nano PG-wire) via `psycopg`, logical decoding (`test_decoding`) CDC
 - `mssql`: SQL Server 2022 via `pyodbc`
-- `sqlite`: SQLite 3 via Python stdlib `sqlite3` (zero extra dependencies)
+- `sqlite`: SQLite 3 via Python stdlib `sqlite3` (zero extra dependencies), snapshot-diff CDC (`sqlite_diff`)
 
 ## Runnable Target Drivers (`[target].driver`)
 - `psycopg` (default): Targets **HeliosDB-Nano (`v5.0.1`)**, **HeliosProxy (`v3.3.2`)**, or **stock PostgreSQL (`14–18`)** over PG-wire; uses runtime capability probing (`copy_from_stdin`, `copy_binary`, `batch_upsert`, `alter_add_pk`, `uuidv7`, `json_table`, `multi_statement_txn`, `database_branches`, `via_proxy`, `proxy_sharded`, CHECK/FK enforcement). Supports OID-verified binary `COPY FROM STDIN`, Nano `bulk_load_mode` session GUCs, batched multi-row `ON CONFLICT` upserts, `/*helios:shard=all*/` deletes, and `CopySplit` / `reference_broadcast` Proxy routing.
@@ -30,13 +30,13 @@
 
 ## Runnable CLI Commands
 - `a2h doctor`: Inspect installed drivers and extras.
-- `a2h demo [--target-dsn URL] [--dir PATH] [--keep] [--json]`: Zero-setup live SaaS migration showcase (<1s offline harness or live PG/Nano target).
+- `a2h demo [--target-dsn URL] [--dir PATH] [--keep] [--json]`: Zero-setup live SaaS migration + CDC showcase (<1s offline harness or live PG/Nano target).
 - `a2h wizard`: Interactive config generator + connection & NULL/empty-string smoke test.
-- `a2h assess [-c config.toml] [-f text|json|html] [-o path] [--sharding] [--shards N] [--estimate-refactor] [--app-impact PATH]`: Read-only schema inventory, type provenance, weighted PL/SQL complexity cost, readiness score, sharding advisor, and HTML/JSON/text scorecard.
+- `a2h assess [-c config.toml] [-f text|json|html] [-o path] [--sharding] [--shards N] [--estimate-refactor] [--app-impact PATH]`: Read-only schema inventory, type provenance, weighted PL/SQL complexity cost, overall + per-table readiness %, enterprise licensing flags, sharding advisor, and HTML/JSON/text scorecard.
 - `a2h report [-c config.toml] [-f text|json|html] [-o path]`: Alias of `assess` with format and advisor selectors.
-- `a2h export [-c config.toml] [-o schema.sql] [--proxy-config proxy.toml] [--nodes ...] [--shards N]`: Emit ordered DDL and optionally a validated HeliosProxy `[sharding]` config.
-- `a2h migrate [-c config.toml] [--sandbox-branch NAME] [--branch-ttl 1h] [--drop-branch] [--ai-rewrite]` / `a2h load [-c config.toml]`: Execute schema + parallel/resumable PK-range chunk load, optionally inside an isolated CoW branch or with LLM-verified procedural translation.
-- `a2h clone -c config.toml [--target-nano PATH] [--where tbl=expr] [--limit N] [--sample-pct P] [--mask tbl.col=strat]`: Referentially-intact, deterministically PII-masked subsetting into `.nano` or PG/Nano targets.
+- `a2h export [-c config.toml] [-o schema.sql] [--proxy-config proxy.toml] [--nodes ...] [--shards N]`: Emit ordered DDL (honoring cached `[capability]` flags) and optionally a validated HeliosProxy `[sharding]` config.
+- `a2h migrate [-c config.toml] [--sandbox-branch NAME] [--branch-ttl 1h] [--drop-branch|--keep-branch] [--ai-rewrite]` / `a2h load [-c config.toml]`: Execute schema + parallel/resumable PK-range chunk load, optionally inside an isolated CoW branch or with LLM-verified procedural translation.
+- `a2h clone -c config.toml [--target-nano PATH] [--where tbl=expr] [--limit N] [--sample-pct|--sample P] [--mask tbl.col=strat]`: Referentially-intact, deterministically PII-masked subsetting into `.nano` or PG/Nano targets.
 - `a2h diff -c config.toml [--sample 0] [-f text|json|markdown|junit] [--emit-repair-sql PATH]`: Cross-DB canonical parity diff and repair SQL generator (exits non-zero on drift).
 - `a2h app-impact -c config.toml [-o migration_impact.json]`: Emit identifier/type/idiom changes and ready-to-run `CodeKB-MCP` (`helios`) queries.
 - `a2h cutover -c config.toml [--extract NAME] [--sample 100] [--force] [--dry-run]`: Zero-downtime write-hold cutover behind HeliosProxy `/api/switchover` with parity-gated rollback.

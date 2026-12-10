@@ -1,10 +1,10 @@
 # Any2HeliosDB
 
 **Migrate Oracle, MySQL, PostgreSQL, SQL Server, and SQLite into HeliosDB-Nano or stock PostgreSQL.**
-A modern, Apache-2.0, clean-room Python successor to [Ora2Pg](https://github.com/darold/ora2pg):
-an interactive setup wizard, a 15-second zero-setup demo (`a2h demo`), a parallel + resumable data load,
+A modern, Apache-2.0, clean-room, **Zero-JVM, Zero-Kafka** Python successor to [Ora2Pg](https://github.com/darold/ora2pg):
+an interactive setup wizard, a 15-second zero-setup demo (`a2h demo`, incl. live CDC), a parallel + resumable data load,
 HeliosProxy sharded routing + zero-downtime `cutover`, standalone `diff` + repair SQL, PII-masked
-referential cloning (`a2h clone` → `.nano`), live monitoring, GoldenGate-style CDC, and an MCP server.
+referential cloning (`a2h clone` → `.nano`), per-table readiness & licensing scorecard (`a2h assess`), live monitoring, GoldenGate-style CDC, and an MCP server.
 
 `mcp-name: io.github.HeliosDatabase/any2heliosdb`
 
@@ -107,9 +107,10 @@ a2h extracts      -c config.toml   # list extracts + capture/apply positions
 ```
 
 Oracle capture is **SCN-watermark** — a full snapshot on the first cycle, then
-incremental (`ORA_ROWSCN`) after. **MySQL** capture is **log-based binlog** and
-**PostgreSQL** capture is **log-based logical decoding** (`test_decoding`) — both
-real I/U/D, including deletes. Apply is an idempotent upsert
+incremental (`ORA_ROWSCN`) after. **MySQL** capture is **log-based binlog**,
+**PostgreSQL** capture is **log-based logical decoding** (`test_decoding`), and
+**SQLite** capture is **snapshot-diff** (`sqlite_diff`) — all emitting
+real I/U/D events, including FK-ordered deletes. Apply is an idempotent upsert
 (`INSERT … ON CONFLICT … DO UPDATE`), so re-running a trail slice never
 duplicates. Oracle LogMiner and SQL Server CDC are on the
 [roadmap](docs/cdc.md), built on the same Extract → trail → Replicat spine, and
@@ -227,14 +228,16 @@ When targeting **HeliosProxy (`v3.3.2`)**, `a2h` auto-detects `[sharding]` via
 
 ### High-leverage community workflows
 
-- **15-second live demo:** `a2h demo` (optional `--target-dsn`, `--dir`, `--keep`).
+- **Zero-JVM, Zero-Kafka 15-second live demo (incl. CDC):** `a2h demo` (optional `--target-dsn`, `--dir`, `--keep`).
+- **Executive TCO & Readiness Scorecard:** `a2h assess -f html -o scorecard.html --sharding --estimate-refactor`
+  (weighted PL/SQL cost, per-table readiness %, enterprise lock-in flags, and HeliosProxy layout preview).
 - **Cross-DB CI diff & repair:** `a2h diff -c config.toml --format markdown --emit-repair-sql repair.sql`
   (plus composite [GitHub Action](.github/actions/any2heliosdb-diff/action.yml)).
 - **Referentially-intact PII-masked subsetting:** `a2h clone -c config.toml --where orgs="id <= 10" --mask users.email=email --target-nano ./dev.nano`.
 - **Application refactoring impact (`CodeKB-MCP` bridge):** `a2h app-impact -c config.toml -o impact.json`.
 - **Branch-sandboxed rehearsal & AI procedural rewrite:** `a2h migrate -c config.toml --sandbox-branch rehearsal_1`
   (rehearses table + row loads cleanly in an expiring Nano CoW branch; branch-restricted parent DDL like `CREATE INDEX` / `ADD FOREIGN KEY` / `CREATE VIEW` emits non-fatal warnings),
-  and `a2h migrate --ai-rewrite` / `a2h assess --estimate-refactor` powered by `[llm]`.
+  and `a2h migrate --ai-rewrite` / `a2h assess --estimate-refactor` powered by `[llm]` (uses hybrid schema compile + CoW branch smoke verification on Nano `5.0`).
 
 ---
 

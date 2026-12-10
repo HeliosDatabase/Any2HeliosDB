@@ -12,7 +12,7 @@ import json
 import xml.etree.ElementTree as ET
 from dataclasses import asdict, dataclass, field
 from decimal import Decimal
-from typing import TYPE_CHECKING, Any, List, Sequence, Tuple
+from typing import TYPE_CHECKING, Any, List, Optional, Sequence, Tuple
 
 from ..core.catalog_model import Table, order_tables_by_fk
 from ..core.identifiers import quote_table as _quote_table, render_ident as _ident
@@ -292,12 +292,13 @@ def run_diff(
     sample_rows: int = 0,
     max_errors: int = 50,
     emit_repair_sql: bool = False,
+    target_driver: Optional[Any] = None,
 ) -> DiffReport:
     """Compare source and target across structure, row counts, and canonical SHA-256 hashes."""
     from ..config.store import build_source_adapter, build_target_driver, connect_both
 
     src = build_source_adapter(cfg)
-    tgt = build_target_driver(cfg)
+    tgt = target_driver if target_driver is not None else build_target_driver(cfg)
     connect_both(src, tgt)
     try:
         schema = src.introspect_schema(cfg.source.schema)

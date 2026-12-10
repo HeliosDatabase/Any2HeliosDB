@@ -7,7 +7,7 @@ source-agnostic, so log-based sources (v2) and HeliosDB-as-source drop in here.
 from __future__ import annotations
 
 import os
-from typing import Dict, Iterator, List, Optional, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 from ..core.change_record import INSERT, ChangeRecord, source_pos_key
 from ..errors import Any2HeliosError
@@ -44,6 +44,10 @@ def _trail_dir(cfg, name: str) -> str:
 
 def _binlog_pos_file(cfg, name: str) -> str:
     return os.path.join(_trail_dir(cfg, name), "binlog.pos")
+
+
+def _sqlite_state_file(cfg, name: str) -> str:
+    return os.path.join(_trail_dir(cfg, name), "sqlite_state.json")
 
 
 def _mysql_coord_key(coord: str) -> Optional[Tuple[int, int]]:
@@ -438,6 +442,38 @@ def run_extract(cfg, name: str, refresh_tables: bool = False) -> Dict[str, objec
                     "since": "(slot)", "skipped": skipped + snap_skipped, "mode": "logical",
                     "new_tables": new_tables, "snapshotted": snap_rows}
 
+        if cfg.source.dialect is SourceDialect.SQLITE:
+            from .sources.sqlite_snapshot import SqliteSnapshotSource
+
+            sqlite_source = SqliteSnapshotSource(
+                adapter, schema_name, capture_tables, _sqlite_state_file(cfg, name)
+            )
+            records, new_watermark, skipped = sqlite_source.capture(ext.watermark)
+            trail.heal_torn_tail()
+            records = _drop_already_trailed(trail, records)
+            captured = trail.append(records)
+            snap_rows, snap_skipped = _snapshot_and_adopt(
+                cfg, reg, name, refresh_tables, new_tables, adapter, trail,
+                schema_name, schema_ir, current_names, new_watermark, records,
+            )
+            captured += snap_rows
+            if refresh_tables and new_tables:
+                adopted_set = set(new_tables)
+                sqlite_source.adopt_tables_into_state(
+                    [t for t in schema_ir.tables if t.name in adopted_set]
+                )
+            sqlite_source.save_state()
+            reg.set_watermark(name, new_watermark)
+            return {
+                "captured": captured,
+                "watermark": new_watermark,
+                "since": ext.watermark,
+                "skipped": skipped + snap_skipped,
+                "mode": "sqlite_diff",
+                "new_tables": new_tables,
+                "snapshotted": snap_rows,
+            }
+
         # Default: Oracle SCN-watermark capture.
         oracle_source = OracleScnSource(adapter, schema_name, capture_tables)
         records, new_watermark, skipped = oracle_source.capture(ext.watermark)
@@ -540,7 +576,7 @@ def _mysql_binlog_behind(current: Optional[str],
 # (TOAST-omitting) image at the new key -> silent TOAST loss with no crash. These
 # sources therefore default reconcile OFF; snapshot sources (Oracle SCN, which
 # cannot observe deletes) default it ON.
-_LOG_BASED_DIALECTS = frozenset({"mysql", "postgresql"})
+_LOG_BASED_DIALECTS = frozenset({"mysql", "postgresql", "sqlite"})
 
 
 def _default_reconcile_deletes(cfg) -> bool:
@@ -706,7 +742,13 @@ def _segment_for_apply(records: List[ChangeRecord], rep,
         yield ("barrier", barrier)
 
 
-def run_replicat(cfg, name: str, reconcile_deletes: Optional[bool] = None) -> Dict[str, object]:
+def run_replicat(
+    cfg,
+    name: str,
+    reconcile_deletes: Optional[bool] = None,
+    *,
+    target_driver: Optional[Any] = None,
+) -> Dict[str, object]:
     from ..config.store import build_source_adapter, build_target_driver, connect_both
     from ..constants import Edition
 
@@ -728,7 +770,7 @@ def run_replicat(cfg, name: str, reconcile_deletes: Optional[bool] = None) -> Di
         # propagate (a long-running server otherwise leaks a source socket per failed
         # replicat — the inner try/finally that closes both is not entered yet).
         adapter = build_source_adapter(cfg)
-        target = build_target_driver(cfg)
+        target = target_driver if target_driver is not None else build_target_driver(cfg)
         connect_both(adapter, target)
         try:
             # Gate the apply on a live capability probe: refuse editions whose
@@ -1018,6 +1060,22 @@ def extract_lag(cfg, ext: Extract) -> Optional[Dict[str, object]]:
             return {"mode": "binlog", "trailed_pos": trailed or None,
                     "current_pos": current or None,
                     "files_behind": files_behind, "bytes_behind": bytes_behind}
+        if dialect is SourceDialect.SQLITE:
+            from .sources.sqlite_snapshot import SqliteSnapshotSource
+
+            adapter = build_source_adapter(cfg)
+            adapter.connect()
+            try:
+                schema_ir = adapter.introspect_schema(ext.schema)
+                pinned = set(ext.tables) if ext.tables else None
+                tables = [
+                    t for t in schema_ir.tables if pinned is None or t.name in pinned
+                ]
+                return SqliteSnapshotSource(
+                    adapter, ext.schema, tables, _sqlite_state_file(cfg, ext.name)
+                ).lag()
+            finally:
+                adapter.close()
         if dialect is SourceDialect.ORACLE:
             adapter = build_source_adapter(cfg)
             adapter.connect()
