@@ -1,26 +1,28 @@
 # Any2HeliosDB
 
-**Migrate Oracle, MySQL, PostgreSQL, and SQL Server into HeliosDB-Nano or stock PostgreSQL.**
+**Migrate Oracle, MySQL, PostgreSQL, SQL Server, and SQLite into HeliosDB-Nano or stock PostgreSQL.**
 A modern, Apache-2.0, clean-room Python successor to [Ora2Pg](https://github.com/darold/ora2pg):
-an interactive setup wizard, a parallel + resumable data load, a live full-screen
-migration monitor, structural and row-level validation, a GoldenGate-style
-change-data-capture (CDC) engine, and an MCP server — driving the target over
-the PostgreSQL wire protocol or in-process via embedded HeliosDB-Nano (`nano_embedded`).
+an interactive setup wizard, a 15-second zero-setup demo (`a2h demo`), a parallel + resumable data load,
+HeliosProxy sharded routing + zero-downtime `cutover`, standalone `diff` + repair SQL, PII-masked
+referential cloning (`a2h clone` → `.nano`), live monitoring, GoldenGate-style CDC, and an MCP server.
 
 `mcp-name: io.github.HeliosDatabase/any2heliosdb`
 
-The CLI is **`a2h`**. Sources: **Oracle, MySQL, PostgreSQL, and SQL Server** —
-all validated end-to-end. Primary runnable targets: **HeliosDB-Nano (`v5.0.1`)**
-over PostgreSQL wire (with streaming text + binary `COPY FROM STDIN` and
-`bulk_load_mode`) or embedded `.nano` (`nano_embedded`), and **stock PostgreSQL
-14–18** — plus a **MySQL** target for heterogeneous / migrate-back flows.
+The CLI is **`a2h`**. Sources: **Oracle, MySQL, PostgreSQL, SQL Server, and SQLite**
+(stdlib `sqlite3`, zero extra deps). Primary runnable targets: **HeliosDB-Nano (`v5.0.1`)**
+over PostgreSQL wire (with streaming text + binary `COPY FROM STDIN`,
+`bulk_load_mode`, and CoW branches) or embedded `.nano` (`nano_embedded`),
+**HeliosProxy (`v3.3.2`)** sharded clusters, and **stock PostgreSQL 14–18** —
+plus a **MySQL 8** target for heterogeneous / migrate-back flows.
 
 ```bash
 pip install any2heliosdb[oracle]   # add [mysql] / [mssql] / [mcp] / [all] as needed
-a2h wizard            # connect, smoke-test, write config.toml
-a2h migrate -c config.toml
-a2h monitor -c config.toml          # (optional, in another terminal) watch it live
-a2h test-count -c config.toml && a2h test-data -c config.toml
+a2h demo                           # zero-setup <1s showcase on any machine
+a2h wizard                         # connect, smoke-test, write config.toml
+a2h migrate -c config.toml         # add --sandbox-branch <name> to rehearse safely
+a2h monitor -c config.toml         # (optional, in another terminal) watch it live
+a2h diff -c config.toml --format markdown
+a2h cutover -c config.toml         # zero-downtime write-hold + parity-gated flip behind HeliosProxy
 ```
 
 ---
@@ -126,12 +128,13 @@ heterogeneous "migrate-back" sinks (HeliosDB → MySQL) are already supported.
 
 ### Source dialect × runnable target matrix
 
-| Source | HeliosDB-Nano (`v5.0.1`) | Stock PostgreSQL (14–18) | MySQL 8 (migrate-back) |
+| Source | HeliosDB-Nano (`v5.0.1`) / HeliosProxy (`v3.3.2`) | Stock PostgreSQL (14–18) | MySQL 8 (migrate-back) |
 |---|---|---|---|
 | **Oracle 21c** | `psycopg` ✅ · `nano_embedded` ✅ | `psycopg` ✅ | `mysql` ✅ |
 | **MySQL 8** | `psycopg` ✅ · `nano_embedded` ✅ | `psycopg` ✅ | — |
 | **PostgreSQL 14–18** | `psycopg` ✅ · `nano_embedded` ✅ | `psycopg` ✅ | `mysql` ✅ |
 | **SQL Server 2022** | `psycopg` ✅ · `nano_embedded` ✅ | `psycopg` ✅ | — |
+| **SQLite 3** *(stdlib)* | `psycopg` ✅ · `nano_embedded` ✅ | `psycopg` ✅ | `mysql` ✅ |
 
 The primary PG-wire driver is **`psycopg`**, so `a2h` doubles as an
 `Oracle / MySQL / SQL Server → Stock PostgreSQL 14–18` migrator (see
@@ -207,6 +210,31 @@ a PostgreSQL-wire source adapter reads HeliosDB-Nano (or PostgreSQL) *out*, and 
 
 Pick the driver in `[target].driver` (`"psycopg"`, `"nano_embedded"`, `"mysql"`,
 or `"native"`); see [configuration](docs/guides/configuration.md#driver-selection).
+
+### HeliosProxy `v3.3.2` sharded clusters & zero-downtime cutover
+
+When targeting **HeliosProxy (`v3.3.2`)**, `a2h` auto-detects `[sharding]` via
+`EXPLAIN (HELIOS, FORMAT JSON) SELECT 1`:
+- Routes `sharded` tables through `CopySplit` text `COPY` and `reference` / `local`
+  tables through literal `INSERT` broadcast across every shard.
+- Prefixes range/keyless cleanup deletes with `/*helios:shard=all*/ DELETE` so
+  default `keyless_write = "refuse"` stays safe.
+- Generates validated `[sharding]` topologies with `a2h assess --sharding` and
+  `a2h export --proxy-config proxy.toml`.
+- Coordinates write-hold cutover (`a2h cutover -c config.toml`) via `/api/switchover`,
+  CDC drain, parity validation, `/api/migration/cutover` (when mirroring is on),
+  and automatic rollback + release on mismatch.
+
+### High-leverage community workflows
+
+- **15-second live demo:** `a2h demo` (optional `--target-dsn`, `--dir`, `--keep`).
+- **Cross-DB CI diff & repair:** `a2h diff -c config.toml --format markdown --emit-repair-sql repair.sql`
+  (plus composite [GitHub Action](.github/actions/any2heliosdb-diff/action.yml)).
+- **Referentially-intact PII-masked subsetting:** `a2h clone -c config.toml --where orgs="id <= 10" --mask users.email=email --target-nano ./dev.nano`.
+- **Application refactoring impact (`CodeKB-MCP` bridge):** `a2h app-impact -c config.toml -o impact.json`.
+- **Branch-sandboxed rehearsal & AI procedural rewrite:** `a2h migrate -c config.toml --sandbox-branch rehearsal_1`
+  (rehearses table + row loads cleanly in an expiring Nano CoW branch; branch-restricted parent DDL like `CREATE INDEX` / `ADD FOREIGN KEY` / `CREATE VIEW` emits non-fatal warnings),
+  and `a2h migrate --ai-rewrite` / `a2h assess --estimate-refactor` powered by `[llm]`.
 
 ---
 

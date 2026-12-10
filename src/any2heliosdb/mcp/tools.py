@@ -85,8 +85,11 @@ _CONFIG_PROP: Dict[str, Dict[str, Any]] = {
     "options": {"type": "object", "description": "Inline [options] config block."},
     "cdc": {"type": "object", "description": "Inline [cdc] tuning block (capture_batch, "
             "apply_batch, poison_retries, poison_max_per_run, trail_rotate_mb, txn_apply)."},
+    "proxy": {"type": "object", "description": "Inline [proxy] HeliosProxy admin & sharding block."},
+    "llm": {"type": "object", "description": "Inline [llm] procedural rewrite model block."},
     "data_type": {"type": "object", "description": "Ora2Pg-style DATA_TYPE overrides."},
     "modify_type": {"type": "object", "description": "Ora2Pg-style MODIFY_TYPE overrides."},
+    "mask": {"type": "object", "description": "PII column masking rules (table.column -> strategy)."},
     "capability": {"type": "object", "description": "Inline [capability] metadata block."},
 }
 
@@ -100,7 +103,10 @@ def _load_cfg(args: Dict[str, Any]):
         return load_config(str(path))
 
     inline: Dict[str, Any] = {}
-    for key in ("source", "target", "options", "cdc", "data_type", "modify_type", "capability"):
+    for key in (
+        "source", "target", "options", "cdc", "proxy", "llm",
+        "data_type", "modify_type", "mask", "capability",
+    ):
         if isinstance(args.get(key), dict):
             inline[key] = args[key]
     if not inline:
@@ -126,9 +132,11 @@ def _run_context(cfg):
     ``status``/``resume`` tools find the same ledger a CLI ``migrate`` created."""
     import hashlib
 
+    branch = getattr(cfg.target, "branch", None)
+    tgt_db = "{}@{}".format(cfg.target.dbname, branch) if branch else cfg.target.dbname
     key = "{}:{}/{}->{}:{}/{}".format(
         cfg.source.host, cfg.source.port, cfg.source.schema or "",
-        cfg.target.host, cfg.target.port, cfg.target.dbname)
+        cfg.target.host, cfg.target.port, tgt_db)
     run_id = "run_" + hashlib.sha1(key.encode("utf-8")).hexdigest()[:10]
     from ..core.manifest import manifest_path_for
     backend = getattr(cfg.options, "manifest_backend", "sqlite")
@@ -168,6 +176,7 @@ def _h_doctor(args: Dict[str, Any]) -> Dict[str, Any]:
 
     checks = [
         ("psycopg", "psycopg (v3)", "target: PG-wire driver [core]"),
+        ("sqlite3", "sqlite3", "source: SQLite [stdlib]"),
         ("oracledb", "oracledb", "source: Oracle / native target [extra: oracle]"),
         ("pymysql", "pymysql", "source: MySQL / mysql target [extra: mysql]"),
         ("pymysqlreplication", "mysql-replication", "CDC: MySQL binlog capture [extra: mysql-cdc]"),
@@ -221,11 +230,22 @@ def _h_assess(args: Dict[str, Any]) -> Dict[str, Any]:
             edition=cached_target_edition(cfg),
             gap_report=build_procedural_gaps(schema),
         )
+        if args.get("sharding"):
+            from ..assess.sharding import recommend_sharding
+
+            shards = int(args.get("shards") or 2)
+            plan = recommend_sharding(schema, shards=shards, preserve_case=cfg.options.preserve_case)
+            report.sharding_plan = plan.to_dict()
         data = asdict(report)
         # ``asdict`` keeps the Edition Enum instance; normalize to its value so
         # the result is plain JSON (mirrors assess.render).
         data["edition"] = getattr(report.edition, "value", report.edition)
-        return {"ok": True, "report": data}
+        out: Dict[str, Any] = {"ok": True, "report": data}
+        if args.get("estimate_refactor"):
+            from ..assess.estimation import estimate_schema_refactoring
+
+            out["estimation_markdown"] = estimate_schema_refactoring(schema)
+        return out
     finally:
         src.close()
 
@@ -277,7 +297,7 @@ def _h_extracts(args: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def _h_list_config(args: Dict[str, Any]) -> Dict[str, Any]:
-    """Echo back the resolved config (passwords redacted) — read-only inspection."""
+    """Echo back the resolved config (passwords and tokens redacted) — read-only inspection."""
     from ..config.store import to_toml_dict
 
     cfg = _load_cfg(args)
@@ -285,6 +305,10 @@ def _h_list_config(args: Dict[str, Any]) -> Dict[str, Any]:
     for side in ("source", "target"):
         if isinstance(d.get(side), dict):
             d[side].pop("password", None)  # never echo a literal secret
+    if isinstance(d.get("proxy"), dict):
+        d["proxy"].pop("admin_token", None)
+    if isinstance(d.get("llm"), dict):
+        d["llm"].pop("api_key", None)
     return {"ok": True, "config": d}
 
 
@@ -409,16 +433,105 @@ def _h_export(args: Dict[str, Any]) -> Dict[str, Any]:
     try:
         schema = src.introspect_schema(cfg.source.schema)
         review = render_review(schema)
-        return {"ok": True, "ddl": build_ddl(cfg, schema), "review_sql": review or None}
+        out: Dict[str, Any] = {
+            "ok": True,
+            "ddl": build_ddl(cfg, schema),
+            "review_sql": review or None,
+        }
+        if args.get("proxy_config"):
+            from ..assess.sharding import recommend_sharding, render_proxy_toml
+
+            nodes_arg = args.get("nodes")
+            nodes = [str(n) for n in nodes_arg] if isinstance(nodes_arg, list) else None
+            shards = int(args.get("shards") or 2)
+            plan = recommend_sharding(
+                schema,
+                nodes=nodes,
+                shards=shards,
+                preserve_case=cfg.options.preserve_case,
+            )
+            out["proxy_toml"] = render_proxy_toml(plan)
+            out["sharding_plan"] = plan.to_dict()
+        return out
     finally:
         src.close()
 
 
+def _h_sharding_plan(args: Dict[str, Any]) -> Dict[str, Any]:
+    from ..assess.sharding import recommend_sharding, render_proxy_toml, sharding_section_dict
+    from ..config.store import build_source_adapter
+    from ..proxy.client import ProxyAdminClient
+
+    cfg = _load_cfg(args)
+    src = build_source_adapter(cfg)
+    src.connect()
+    try:
+        schema = src.introspect_schema(cfg.source.schema)
+        nodes_arg = args.get("nodes")
+        nodes = [str(n) for n in nodes_arg] if isinstance(nodes_arg, list) else None
+        shards = int(args.get("shards") or 2)
+        plan = recommend_sharding(
+            schema,
+            nodes=nodes,
+            shards=shards,
+            preserve_case=cfg.options.preserve_case,
+        )
+        out: Dict[str, Any] = {
+            "ok": True,
+            "plan": plan.to_dict(),
+            "proxy_toml": render_proxy_toml(plan),
+        }
+        if args.get("what_if") and cfg.proxy.admin_url:
+            client = ProxyAdminClient(cfg.proxy.admin_url, token=cfg.proxy.resolved_token())
+            queries = [str(q) for q in (args.get("queries") or [])]
+            out["what_if"] = client.sharding_what_if(sharding_section_dict(plan), queries=queries)
+        return out
+    finally:
+        src.close()
+
+
+def _h_app_impact(args: Dict[str, Any]) -> Dict[str, Any]:
+    from ..assess.impact import build_app_impact
+    from ..config.store import build_source_adapter, build_type_registry
+
+    cfg = _load_cfg(args)
+    reg = build_type_registry(cfg)
+    src = build_source_adapter(cfg)
+    src.connect()
+    try:
+        schema = src.introspect_schema(cfg.source.schema)
+        return {"ok": True, "impact": build_app_impact(cfg, schema, reg)}
+    finally:
+        src.close()
+
+
+def _h_diff(args: Dict[str, Any]) -> Dict[str, Any]:
+    from dataclasses import asdict
+
+    from ..validate.diff import render_diff_markdown, run_diff
+
+    cfg = _load_cfg(args)
+    rep = run_diff(
+        cfg,
+        sample_rows=int(args.get("sample", 0)),
+        max_errors=int(args.get("max_errors", 50)),
+        emit_repair_sql=bool(args.get("emit_repair_sql")),
+    )
+    out = asdict(rep)
+    out["ok"] = bool(rep.passed)
+    out["markdown"] = render_diff_markdown(rep)
+    return out
+
+
 # Operator (write) ------------------------------------------------------------
 def _h_migrate(args: Dict[str, Any]) -> Dict[str, Any]:
+    from contextlib import nullcontext
+
     from ..config.store import (build_source_adapter, build_target_driver,
                                 build_type_registry, connect_both)
     from ..core.orchestrator import migrate as run_migrate
+    from ..proxy.client import maybe_invalidate_proxy_cache
+    from ..sandbox.branch import sandbox_branch_session
 
     cfg = _load_cfg(args)
     if "parallelism" in args:
@@ -427,25 +540,94 @@ def _h_migrate(args: Dict[str, Any]) -> Dict[str, Any]:
         cfg.options.batch_size = int(args["batch_size"])
     if "drop_existing" in args:
         cfg.options.drop_existing = bool(args["drop_existing"])
-    src = build_source_adapter(cfg)
-    tgt = build_target_driver(cfg)
-    connect_both(src, tgt)
-    try:
-        manifest_path, run_id = _run_context(cfg)
-        stats = run_migrate(
-            src, tgt, schema=cfg.source.schema, registry=build_type_registry(cfg),
-            drop_existing=cfg.options.drop_existing, preserve_case=cfg.options.preserve_case,
-            batch_size=cfg.options.batch_size, prefer_copy=cfg.options.prefer_copy,
-            cfg=cfg, manifest_path=manifest_path, run_id=run_id,
-            parallelism=cfg.options.parallelism,
-            chunks_per_worker=cfg.options.chunks_per_worker,
+
+    sb = args.get("sandbox_branch")
+    ctx = (
+        sandbox_branch_session(
+            cfg,
+            str(sb),
+            ttl=str(args.get("branch_ttl") or "1h"),
+            drop_branch=bool(args.get("drop_branch")),
         )
-        out = _stats_to_dict(stats)
-        out["run_id"] = run_id
-        return out
-    finally:
-        src.close()
-        tgt.close()
+        if sb
+        else nullcontext((cfg, None))
+    )
+    with ctx as (run_cfg, branch_info):
+        reg = build_type_registry(run_cfg)
+        src = build_source_adapter(run_cfg)
+        tgt = build_target_driver(run_cfg)
+        connect_both(src, tgt)
+        try:
+            manifest_path, run_id = _run_context(run_cfg)
+            stats = run_migrate(
+                src, tgt, schema=run_cfg.source.schema, registry=reg,
+                drop_existing=run_cfg.options.drop_existing, preserve_case=run_cfg.options.preserve_case,
+                batch_size=run_cfg.options.batch_size, prefer_copy=run_cfg.options.prefer_copy,
+                cfg=run_cfg, manifest_path=manifest_path, run_id=run_id,
+                parallelism=run_cfg.options.parallelism,
+                chunks_per_worker=run_cfg.options.chunks_per_worker,
+            )
+            out = _stats_to_dict(stats)
+            out["run_id"] = run_id
+            if branch_info is not None:
+                out["sandbox_branch"] = {
+                    "branch": branch_info.branch,
+                    "mode": branch_info.mode,
+                    "expires_in": branch_info.expires_in,
+                }
+            if args.get("ai_rewrite") and int(stats.failed_chunks) == 0:
+                from ..plsql.adapt import adapt_procedural_schema
+
+                schema_ir = src.introspect_schema(run_cfg.source.schema)
+                proc_rep = adapt_procedural_schema(run_cfg, schema_ir, reg, tgt)
+                out["ai_procedural"] = {
+                    "sandbox_mode": proc_rep.sandbox_mode,
+                    "routines_verified": proc_rep.routines_verified,
+                    "routines_deferred": proc_rep.routines_deferred,
+                    "estimation_markdown": proc_rep.estimation_markdown or None,
+                }
+            maybe_invalidate_proxy_cache(run_cfg)
+            return out
+        finally:
+            src.close()
+            tgt.close()
+
+
+def _h_clone(args: Dict[str, Any]) -> Dict[str, Any]:
+    from ..clone import run_clone
+    from ..constants import TargetDriverKind
+
+    cfg = _load_cfg(args)
+    if args.get("target_nano"):
+        cfg.target.driver = TargetDriverKind.NANO_EMBEDDED
+        cfg.target.dbname = str(args["target_nano"])
+    where = args.get("where") if isinstance(args.get("where"), dict) else None
+    masks = args.get("masks") if isinstance(args.get("masks"), dict) else None
+    stats = run_clone(
+        cfg,
+        where_filters=where,
+        limit=int(args["limit"]) if args.get("limit") is not None else None,
+        sample_pct=float(args["sample_pct"]) if args.get("sample_pct") is not None else None,
+        masks=masks,
+        seed=str(args.get("seed") or "a2h-clone"),
+    )
+    return _stats_to_dict(stats)
+
+
+def _h_cutover(args: Dict[str, Any]) -> Dict[str, Any]:
+    from dataclasses import asdict
+
+    from ..proxy.cutover import run_cutover
+
+    cfg = _load_cfg(args)
+    rep = run_cutover(
+        cfg,
+        extract_name=args.get("extract"),
+        sample_rows=int(args.get("sample", 100)),
+        force=bool(args.get("force")),
+        dry_run=bool(args.get("dry_run")),
+    )
+    return asdict(rep)
 
 
 def _h_resume(args: Dict[str, Any]) -> Dict[str, Any]:
@@ -556,9 +738,13 @@ def build_catalog(profile: str = "full") -> "ToolRegistry":
                  "Connect both ends, detect edition/capabilities, round-trip a tiny COPY.",
                  _h_smoke_test, properties=dict(cfg_props),
                  title="Connection smoke test", read_only=True, destructive=False, idempotent=True))
+    assess_props = dict(cfg_props)
+    assess_props["sharding"] = {"type": "boolean", "description": "Include HeliosProxy sharding plan."}
+    assess_props["shards"] = {"type": "integer", "description": "Shard count when sharding=true.", "default": 2}
+    assess_props["estimate_refactor"] = {"type": "boolean", "description": "Include Markdown Refactoring Estimation Review."}
     reg.add(Tool("assess", Role.VIEWER,
                  "Inventory + type-mapping + gap/cost assessment of the source schema.",
-                 _h_assess, properties=dict(cfg_props),
+                 _h_assess, properties=assess_props,
                  title="Assess migration", read_only=True, destructive=False, idempotent=True))
     reg.add(Tool("status", Role.VIEWER,
                  "Progress of the current/last migration run from the manifest.",
@@ -596,11 +782,39 @@ def build_catalog(profile: str = "full") -> "ToolRegistry":
                  "FK index).",
                  _h_test_index, properties=dict(cfg_props),
                  title="Validate FK indexes", read_only=True, destructive=False, idempotent=True))
+    export_props = dict(cfg_props)
+    export_props["proxy_config"] = {"type": "boolean", "description": "Also return a validated HeliosProxy proxy.toml string."}
+    export_props["nodes"] = {"type": "array", "items": {"type": "string"}, "description": "Optional shard host:port list."}
+    export_props["shards"] = {"type": "integer", "description": "Shard count when nodes is omitted.", "default": 2}
     reg.add(Tool("export", Role.VIEWER,
                  "Render the source schema to target DDL; returns the DDL text plus the "
                  "procedural review SQL (does not write server-side files).",
-                 _h_export, properties=dict(cfg_props),
+                 _h_export, properties=export_props,
                  title="Export target DDL", read_only=True, destructive=False, idempotent=True))
+
+    shard_props = dict(cfg_props)
+    shard_props["nodes"] = {"type": "array", "items": {"type": "string"}, "description": "Optional shard host:port list."}
+    shard_props["shards"] = {"type": "integer", "description": "Shard count when nodes is omitted.", "default": 2}
+    shard_props["what_if"] = {"type": "boolean", "description": "Evaluate via Proxy /api/sharding/what_if when configured."}
+    shard_props["queries"] = {"type": "array", "items": {"type": "string"}, "description": "Optional sample SQL queries for what_if."}
+    reg.add(Tool("sharding_plan", Role.VIEWER,
+                 "Analyze schema FKs and keys to generate a HeliosProxy [sharding] plan and proxy.toml.",
+                 _h_sharding_plan, properties=shard_props,
+                 title="Sharding topology advisor", read_only=True, destructive=False, idempotent=True))
+
+    reg.add(Tool("app_impact", Role.VIEWER,
+                 "Analyze identifier/type/idiom changes and emit CodeKB-MCP queries for app refactoring.",
+                 _h_app_impact, properties=dict(cfg_props),
+                 title="Application impact analysis", read_only=True, destructive=False, idempotent=True))
+
+    diff_props = dict(cfg_props)
+    diff_props["sample"] = {"type": "integer", "description": "Rows per table (0 = all).", "default": 0}
+    diff_props["max_errors"] = {"type": "integer", "description": "Max drift rows per table.", "default": 50}
+    diff_props["emit_repair_sql"] = {"type": "boolean", "description": "Include idempotent repair SQL.", "default": False}
+    reg.add(Tool("diff", Role.VIEWER,
+                 "Cross-DB structure + row SHA-256 diff with Markdown summary and optional repair SQL.",
+                 _h_diff, properties=diff_props,
+                 title="Cross-DB diff", read_only=True, destructive=False, idempotent=True))
     reg.add(Tool("list_config", Role.VIEWER,
                  "Echo the resolved config (passwords redacted).",
                  _h_list_config, properties=dict(cfg_props),
@@ -615,6 +829,10 @@ def build_catalog(profile: str = "full") -> "ToolRegistry":
     migrate_props["parallelism"] = {"type": "integer", "description": "Override parallel workers."}
     migrate_props["batch_size"] = {"type": "integer", "description": "Override fetch/insert batch size."}
     migrate_props["drop_existing"] = {"type": "boolean", "description": "Drop target tables first."}
+    migrate_props["sandbox_branch"] = {"type": "string", "description": "Rehearse inside an isolated HeliosDB CoW branch."}
+    migrate_props["branch_ttl"] = {"type": "string", "description": "Branch lifetime (e.g. '1h')."}
+    migrate_props["drop_branch"] = {"type": "boolean", "description": "Drop sandbox branch after migrate."}
+    migrate_props["ai_rewrite"] = {"type": "boolean", "description": "Translate & sandbox-verify procedural objects via [llm]."}
     reg.add(Tool("migrate", Role.OPERATOR,
                  "Run a full schema+data migration; returns structured stats.",
                  _h_migrate, properties=migrate_props,
@@ -623,6 +841,17 @@ def build_catalog(profile: str = "full") -> "ToolRegistry":
                  "Load data (currently runs the full migrate).",
                  _h_migrate, properties=migrate_props,
                  title="Load data", read_only=False, destructive=True, idempotent=False))
+    clone_props = dict(cfg_props)
+    clone_props["target_nano"] = {"type": "string", "description": "Optional embedded .nano capsule output directory."}
+    clone_props["where"] = {"type": "object", "description": "Per-table WHERE filter map."}
+    clone_props["limit"] = {"type": "integer", "description": "Max rows per table."}
+    clone_props["sample_pct"] = {"type": "number", "description": "Deterministic sampling percentage (0..100)."}
+    clone_props["masks"] = {"type": "object", "description": "PII masking map (table.column -> strategy)."}
+    clone_props["seed"] = {"type": "string", "description": "Deterministic masking/sampling seed."}
+    reg.add(Tool("clone", Role.OPERATOR,
+                 "Create a referentially-intact, PII-masked subset in the target or a .nano capsule.",
+                 _h_clone, properties=clone_props,
+                 title="Clone masked subset", read_only=False, destructive=True, idempotent=False))
     reg.add(Tool("resume", Role.OPERATOR,
                  "Resume an interrupted migration run from its manifest.",
                  _h_resume, properties=dict(cfg_props),
@@ -672,6 +901,15 @@ def build_catalog(profile: str = "full") -> "ToolRegistry":
                  "Headless config write: smoke-test a config and persist it.",
                  _h_wizard, properties=wiz_props,
                  title="Write config", read_only=False, destructive=True, idempotent=False))
+    cutover_props = dict(cfg_props)
+    cutover_props["extract"] = {"type": "string", "description": "Optional CDC extract name to drain during write hold."}
+    cutover_props["sample"] = {"type": "integer", "description": "Row sample size per table (-1 skips).", "default": 100}
+    cutover_props["force"] = {"type": "boolean", "description": "Proceed past lag/parity warnings.", "default": False}
+    cutover_props["dry_run"] = {"type": "boolean", "description": "Check readiness without holding writes.", "default": False}
+    reg.add(Tool("cutover", Role.ADMIN,
+                 "Orchestrate zero-downtime cutover via HeliosProxy (/api/switchover + parity rollback).",
+                 _h_cutover, properties=cutover_props,
+                 title="Zero-downtime cutover", read_only=False, destructive=True, idempotent=False))
     return reg
 
 

@@ -1,18 +1,18 @@
 ---
 name: any2heliosdb
-description: Operate Any2HeliosDB (`a2h`) migrations, assessments, parity validation, CDC trails, and MCP server tools safely for Oracle, MySQL, PostgreSQL, and SQL Server targets into HeliosDB-Nano v5.0.1 or stock PostgreSQL 14-18.
+description: Operate Any2HeliosDB (`a2h`) migrations, assessments, parity diff/repair, masked cloning, HeliosProxy cutovers, CDC trails, and MCP server tools safely for Oracle, MySQL, PostgreSQL, SQL Server, and SQLite into HeliosDB-Nano v5.0.1, HeliosProxy v3.3.2, or stock PostgreSQL 14-18.
 ---
 
 # Any2HeliosDB (`a2h`)
 
 ## Workflow
 
-1. **Inspect environment:** Run `a2h doctor` (or MCP `doctor`) to confirm available drivers (`oracledb`, `pymysql`, `pyodbc`, `psycopg`, `heliosdb_nano`).
-2. **Configure & smoke-test:** Run `a2h wizard` or pass inline/TOML config (`[source]`, `[target]`, `[options]`, `[cdc]`) through `validate_config` + `smoke_test`. Never store literal passwords in committed configs; use `password_env`.
-3. **Assess before writing:** Run `a2h assess -c config.toml -f json` (or `-f html` / MCP `assess`) to inspect table inventory, type provenance, PL/SQL complexity cost, readiness percentage, and target gaps.
-4. **Migrate cleanly:** Run `a2h migrate -c config.toml` (or MCP `migrate` / `a2h(action="migrate")`). Interrupted runs resume safely via `a2h resume -c config.toml` without duplicating chunks.
-5. **Validate parity:** Gate CI with `a2h test`, `a2h test-count`, `a2h test-data`, and `a2h test-index` (non-zero exit on any blocker mismatch).
-6. **CDC pipeline:** Capture changes with `a2h extract <name>` and apply idempotently with `a2h replicat <name>`. Check lag via `a2h extracts --lag` and retire PG replication slots cleanly via `a2h extract <name> --drop`.
+1. **Zero-setup check or environment inspection:** Run `a2h demo` to verify the full end-to-end flow locally, and `a2h doctor` (or MCP `doctor`) to inspect installed drivers (`psycopg`, `sqlite3`, `oracledb`, `pymysql`, `pyodbc`, `heliosdb_nano`).
+2. **Configure & smoke-test:** Run `a2h wizard` or pass inline/TOML config (`[source]`, `[target]`, `[options]`, `[cdc]`, `[proxy]`, `[llm]`, `[mask]`) through `validate_config` + `smoke_test`. Never store literal passwords or API tokens in committed configs; use `*_env` keys.
+3. **Assess & design sharding/app changes:** Run `a2h assess -c config.toml -f html --sharding --estimate-refactor` and `a2h app-impact -c config.toml` (or MCP `assess`, `sharding_plan`, `app_impact`) to generate HTML scorecards, validated `proxy.toml` sharding configs (`a2h export --proxy-config`), and `CodeKB-MCP` app refactor queries.
+4. **Rehearse & migrate cleanly:** Rehearse inside an expiring Nano CoW branch with `a2h migrate -c config.toml --sandbox-branch rehearsal_1`, and opt into LLM-verified stored-routine translation via `--ai-rewrite`. Interrupted runs resume safely via `a2h resume -c config.toml`.
+5. **Validate parity, diff & cut over:** Gate CI with `a2h diff -c config.toml --format markdown --emit-repair-sql repair.sql` (and `test` / `test-count` / `test-data` / `test-index`). When running behind HeliosProxy `v3.3.2`, orchestrate write-hold cutover with `a2h cutover -c config.toml`.
+6. **Masked subsets & CDC pipeline:** Build safe developer `.nano` capsules via `a2h clone -c config.toml --mask users.email=email --target-nano ./dev.nano`. For live CDC, run `a2h extract <name>` + `a2h replicat <name>`.
 
 ## MCP Usage
 

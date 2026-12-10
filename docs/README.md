@@ -1,7 +1,7 @@
 # Any2HeliosDB documentation
 
-`a2h` migrates **Oracle, MySQL, PostgreSQL, and SQL Server** into
-**HeliosDB-Nano (`v5.0.1`)** or **stock PostgreSQL (14–18)** over the
+`a2h` migrates **Oracle, MySQL, PostgreSQL, SQL Server, and SQLite** into
+**HeliosDB-Nano (`v5.0.1`)**, **HeliosProxy (`v3.3.2`)** clusters, or **stock PostgreSQL (14–18)** over the
 PostgreSQL wire protocol (or in-process via `nano_embedded`), with a setup
 wizard, a parallel + resumable load, validation, a GoldenGate-style CDC engine,
 and an MCP server.

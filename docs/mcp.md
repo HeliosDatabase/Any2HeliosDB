@@ -137,23 +137,28 @@ error** (JSON-RPC code `-32001`, `data.status = 403`).
 | `test_count` | viewer | `validate.counts.run_test_count` |
 | `test_data` | viewer | `validate.data.run_test_data` |
 | `test_index` | viewer | `validate.data.run_test_index` |
-| `export` | viewer | `core.export.build_ddl` (+ `plsql.procedural.render_review`) |
-| `list_config` | viewer | resolved config, passwords redacted |
+| `export` | viewer | `core.export.build_ddl` (+ optional `proxy_toml`) |
+| `sharding_plan` | viewer | `assess.sharding.recommend_sharding` (+ Proxy `what_if`) |
+| `app_impact` | viewer | `assess.impact.build_app_impact` (`CodeKB-MCP` queries) |
+| `diff` | viewer | `validate.diff.run_diff` (+ Markdown & repair SQL) |
+| `list_config` | viewer | resolved config, passwords & tokens redacted |
 | `validate_config` | viewer | config loads + runtime objects build (no I/O) |
-| `migrate` | operator | `core.orchestrator.migrate` |
+| `migrate` | operator | `core.orchestrator.migrate` (+ `--sandbox-branch`, `--ai-rewrite`) |
 | `load` | operator | `core.orchestrator.migrate` |
 | `resume` | operator | `core.orchestrator.migrate` (resume) |
+| `clone` | operator | `clone.run_clone` (PII-masked referential subset) |
 | `extract` | admin | `cdc.engine.run_extract` |
 | `replicat` | admin | `cdc.engine.run_replicat` |
 | `wizard` | admin | headless config write (`save_config`) |
+| `cutover` | admin | `proxy.cutover.run_cutover` (`/api/switchover` + rollback) |
 
 Role → permitted-tool matrix:
 
 | Role | Permitted tools |
 | --- | --- |
-| **viewer** | doctor, smoke_test, assess, status, extracts, test, test_count, test_data, test_index, export, list_config, validate_config |
-| **operator** | *(all viewer)* + migrate, load, resume |
-| **admin** | *(all operator)* + extract, replicat, wizard |
+| **viewer** | doctor, smoke_test, assess, status, extracts, test, test_count, test_data, test_index, export, sharding_plan, app_impact, diff, list_config, validate_config |
+| **operator** | *(all viewer)* + migrate, load, resume, clone |
+| **admin** | *(all operator)* + extract, replicat, wizard, cutover |
 
 ## Protocol, tool annotations & compact profile
 
@@ -173,9 +178,11 @@ Role → permitted-tool matrix:
 ## Specifying the config
 
 Every tool takes **either** a `config` path on the server **or** an inline
-config (the same `[source]` / `[target]` / `[options]` / `[cdc]` blocks, plus
-optional `data_type` / `modify_type` / `capability`). Inline config is fed through
-the exact same `load_config` the CLI uses, so parsing and validation never drift.
+config (the same `[source]` / `[target]` / `[options]` / `[cdc]` / `[proxy]` /
+`[llm]` / `[mask]` blocks, plus optional `data_type` / `modify_type` /
+`capability`). Inline config is fed through the exact same `load_config` the
+CLI uses, so parsing and validation never drift. `list_config` redacts literal
+passwords, `proxy.admin_token`, and `llm.api_key`.
 
 ```jsonc
 // tools/call arguments — by path

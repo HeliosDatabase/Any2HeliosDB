@@ -7,10 +7,12 @@ Verbs mirror Ora2Pg's workflow, modernized: an interactive ``wizard`` plus
 """
 from __future__ import annotations
 
+from contextlib import nullcontext
 import hashlib
 import importlib.util
+import json
 import os
-from typing import NoReturn, Optional, cast
+from typing import List, NoReturn, Optional, cast
 
 import typer
 from rich.console import Console
@@ -22,10 +24,23 @@ app = typer.Typer(
     add_completion=False,
     no_args_is_help=True,
     pretty_exceptions_enable=False,  # we render our own friendly errors in main()
-    help="Migrate Oracle / MySQL / PostgreSQL / SQL Server into HeliosDB-Nano or stock PostgreSQL (a modern Ora2Pg successor).",
+    help="Migrate Oracle / MySQL / PostgreSQL / SQL Server / SQLite into HeliosDB-Nano or stock PostgreSQL (a modern Ora2Pg successor).",
 )
 console = Console()
 CONFIG_OPT = typer.Option("config.toml", "--config", "-c", help="Project config TOML.")
+
+
+def _parse_kv_flags(items: Optional[List[str]], flag: str) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for raw in items or []:
+        if "=" not in raw:
+            _fail("{} expects KEY=VALUE entries (got {!r})".format(flag, raw))
+        k, v = raw.split("=", 1)
+        k = k.strip()
+        if not k:
+            _fail("{} key cannot be empty (got {!r})".format(flag, raw))
+        out[k] = v.strip()
+    return out
 
 
 def _version_callback(value: bool) -> None:
@@ -52,9 +67,11 @@ def _fail(msg: str) -> NoReturn:
 def _run_context(cfg):
     """Deterministic (manifest_path, run_id) for a config, so `resume`/`status`
     find the same ledger as the `migrate` that created it."""
+    branch = getattr(cfg.target, "branch", None)
+    tgt_db = "{}@{}".format(cfg.target.dbname, branch) if branch else cfg.target.dbname
     key = "{}:{}/{}->{}:{}/{}".format(
         cfg.source.host, cfg.source.port, cfg.source.schema or "",
-        cfg.target.host, cfg.target.port, cfg.target.dbname)
+        cfg.target.host, cfg.target.port, tgt_db)
     run_id = "run_" + hashlib.sha1(key.encode("utf-8")).hexdigest()[:10]
     from .core.manifest import manifest_path_for
     backend = getattr(cfg.options, "manifest_backend", "sqlite")
@@ -92,6 +109,7 @@ def doctor() -> None:
             table.add_row(label, "[red]missing[/red]", role)
 
     check("psycopg", "psycopg (v3)", "target: PG-wire driver [core]")
+    check("sqlite3", "sqlite3", "source: SQLite [stdlib]")
     check("oracledb", "oracledb", "source: Oracle / native target [extra: oracle]")
     check("pymysql", "pymysql", "source: MySQL / mysql target [extra: mysql]")
     check("pymysqlreplication", "mysql-replication", "CDC: MySQL binlog capture [extra: mysql-cdc]")
@@ -116,6 +134,10 @@ def assess(
     config: str = CONFIG_OPT,
     fmt: str = typer.Option("text", "--format", "-f", help="text | json | html"),
     output: Optional[str] = typer.Option(None, "--output", "-o", help="Write report to a file."),
+    sharding: bool = typer.Option(False, "--sharding", help="Include HeliosProxy sharding layout recommendations."),
+    shards: int = typer.Option(2, "--shards", help="Shard count for --sharding topology preview."),
+    estimate_refactor: bool = typer.Option(False, "--estimate-refactor", help="Emit Markdown Refactoring Estimation Review for routines/triggers."),
+    app_impact: Optional[str] = typer.Option(None, "--app-impact", help="Also write migration_impact.json for CodeKB-MCP."),
 ) -> None:
     """Assess the migration: object inventory, type mapping, cost estimate, target gaps."""
     from .config.store import build_source_adapter, build_type_registry, load_config
@@ -124,6 +146,7 @@ def assess(
     from .plsql.procedural import build_procedural_gaps
 
     cfg = load_config(config)
+    reg = build_type_registry(cfg)
     src = build_source_adapter(cfg)
     src.connect()
     try:
@@ -133,21 +156,44 @@ def assess(
         # their source to a .review.sql).
         report = build_report(
             schema,
-            build_type_registry(cfg),
+            reg,
             edition=cached_target_edition(cfg),
             gap_report=build_procedural_gaps(schema),
         )
+        if sharding:
+            from .assess.sharding import recommend_sharding
+
+            plan = recommend_sharding(schema, shards=shards, preserve_case=cfg.options.preserve_case)
+            report.sharding_plan = plan.to_dict()
         renderer = {"text": render.render_text, "json": render.render_json,
                     "html": render.render_html}.get(fmt)
         if renderer is None:
             _fail("unknown format '{}' (text|json|html)".format(fmt))
         text = renderer(report)
+        if estimate_refactor:
+            from .assess.estimation import estimate_schema_refactoring
+
+            est_md = estimate_schema_refactoring(schema)
+            if fmt == "text" and not output:
+                text = text + "\n\n" + est_md
+            elif output:
+                est_path = output + ".refactoring.md"
+                with open(est_path, "w") as ef:
+                    ef.write(est_md)
+                console.print("wrote {}".format(est_path))
         if output:
             with open(output, "w") as f:
                 f.write(text)
             console.print("wrote {}".format(output))
         else:
             console.print(text)
+        if app_impact:
+            from .assess.impact import build_app_impact
+
+            impact_data = build_app_impact(cfg, schema, reg)
+            with open(app_impact, "w") as af:
+                json.dump(impact_data, af, indent=2)
+            console.print("wrote {}".format(app_impact))
     finally:
         src.close()
 
@@ -157,6 +203,11 @@ def assess(
 def export(
     config: str = CONFIG_OPT,
     output: str = typer.Option("schema.sql", "--output", "-o", help="DDL output file."),
+    proxy_config: Optional[str] = typer.Option(None, "--proxy-config", help="Also generate a validated HeliosProxy proxy.toml config."),
+    nodes: Optional[str] = typer.Option(None, "--nodes", help="Comma-separated shard nodes (host:port,...) for --proxy-config."),
+    shards: int = typer.Option(2, "--shards", help="Shard count when --nodes is omitted (for --proxy-config)."),
+    listen: str = typer.Option("0.0.0.0:5432", "--listen", help="Proxy PG listen address for --proxy-config."),
+    admin_listen: str = typer.Option("127.0.0.1:9090", "--admin-listen", help="Proxy admin listen address for --proxy-config."),
 ) -> None:
     """Export the source schema as HeliosDB DDL (tables, sequences, indexes, FKs, views)."""
     from .config.store import build_source_adapter, load_config
@@ -173,8 +224,8 @@ def export(
             f.write(build_ddl(cfg, schema))
         console.print("wrote {} ({} tables, {} sequences, {} views)".format(
             output, len(schema.tables), len(schema.sequences), len(schema.views)))
-        # Procedural/advanced objects are NOT auto-translated (v1.0.0); emit their
-        # verbatim source to a .review.sql companion for manual porting.
+        # Procedural/advanced objects are NOT auto-translated by default; emit their
+        # verbatim source to a .review.sql companion for manual porting or --ai-rewrite.
         from .plsql.procedural import render_review
         review = render_review(schema)
         if review:
@@ -185,53 +236,102 @@ def export(
             console.print(
                 "wrote {} ({} routines, {} triggers, {} materialized views — manual review)".format(
                     review_path, len(schema.routines), len(schema.triggers), len(schema.mviews)))
+        if proxy_config:
+            from .assess.sharding import recommend_sharding, render_proxy_toml
+
+            node_list = [n.strip() for n in nodes.split(",") if n.strip()] if nodes else None
+            plan = recommend_sharding(
+                schema,
+                nodes=node_list,
+                shards=shards,
+                listen_address=listen,
+                admin_address=admin_listen,
+                preserve_case=cfg.options.preserve_case,
+            )
+            with open(proxy_config, "w") as pf:
+                pf.write(render_proxy_toml(plan))
+            console.print("wrote {} ({} shards, {} tables)".format(
+                proxy_config, len(plan.shards), len(plan.tables)))
     finally:
         src.close()
 
 
 # --- migrate (schema + data) -------------------------------------------------
 @app.command()
-def migrate(config: str = CONFIG_OPT) -> None:
+def migrate(
+    config: str = CONFIG_OPT,
+    sandbox_branch: Optional[str] = typer.Option(None, "--sandbox-branch", help="Rehearse migration inside an isolated HeliosDB CoW branch."),
+    branch_ttl: str = typer.Option("1h", "--branch-ttl", help="Expiring branch lifetime (e.g. '30m', '1h') for --sandbox-branch."),
+    drop_branch: bool = typer.Option(False, "--drop-branch", help="Drop --sandbox-branch automatically when complete."),
+    ai_rewrite: bool = typer.Option(False, "--ai-rewrite", help="Translate & sandbox-verify stored routines/triggers via [llm]."),
+) -> None:
     """Run a full schema+data migration end to end (the primary command)."""
     from .config.store import (build_source_adapter, build_target_driver,
                                build_type_registry, connect_both, load_config)
-    from .core.orchestrator import migrate as run_migrate
-
     from .core.loader import ResumeDriftError
+    from .core.orchestrator import migrate as run_migrate
+    from .proxy.client import maybe_invalidate_proxy_cache
+    from .sandbox.branch import sandbox_branch_session
 
     cfg = load_config(config)
-    src = build_source_adapter(cfg)
-    tgt = build_target_driver(cfg)
-    connect_both(src, tgt)
-    try:
-        manifest_path, run_id = _run_context(cfg)
+    ctx = (
+        sandbox_branch_session(cfg, sandbox_branch, ttl=branch_ttl, drop_branch=drop_branch)
+        if sandbox_branch
+        else nullcontext((cfg, None))
+    )
+    with ctx as (run_cfg, branch_info):
+        reg = build_type_registry(run_cfg)
+        src = build_source_adapter(run_cfg)
+        tgt = build_target_driver(run_cfg)
+        connect_both(src, tgt)
         try:
-            stats = run_migrate(
-                src, tgt, schema=cfg.source.schema, registry=build_type_registry(cfg),
-                drop_existing=cfg.options.drop_existing, preserve_case=cfg.options.preserve_case,
-                batch_size=cfg.options.batch_size, prefer_copy=cfg.options.prefer_copy,
-                cfg=cfg, manifest_path=manifest_path, run_id=run_id, parallelism=cfg.options.parallelism,
-                chunks_per_worker=cfg.options.chunks_per_worker,
-            )
-        except ResumeDriftError as e:
-            # A drop_existing=false re-run resumes the recorded plan; if it can't be
-            # replayed safely (e.g. a recorded table vanished) fail closed, cleanly.
-            _fail(str(e))
-        console.print("[green]migrated[/green] {} tables, {} rows (load_mode={})".format(
-            stats.tables, stats.total_rows, stats.load_mode))
-        for tbl, n in stats.rows.items():
-            console.print("  {} -> {}".format(tbl, n))
-        for w in stats.warnings:
-            console.print("  [yellow]warn:[/yellow] {}".format(w))
-        # A partial load must NOT look like success: fail loudly so CI/automation
-        # catches it and the user can `a2h status` / `a2h resume`.
-        if stats.failed_chunks:
-            console.print("[red]error:[/red] {} chunk(s) failed to load — the target is "
-                          "INCOMPLETE. Run `a2h status` then `a2h resume`.".format(stats.failed_chunks))
-            raise typer.Exit(code=1)
-    finally:
-        src.close()
-        tgt.close()
+            manifest_path, run_id = _run_context(run_cfg)
+            try:
+                stats = run_migrate(
+                    src, tgt, schema=run_cfg.source.schema, registry=reg,
+                    drop_existing=run_cfg.options.drop_existing, preserve_case=run_cfg.options.preserve_case,
+                    batch_size=run_cfg.options.batch_size, prefer_copy=run_cfg.options.prefer_copy,
+                    cfg=run_cfg, manifest_path=manifest_path, run_id=run_id,
+                    parallelism=run_cfg.options.parallelism,
+                    chunks_per_worker=run_cfg.options.chunks_per_worker,
+                )
+            except ResumeDriftError as e:
+                _fail(str(e))
+            console.print("[green]migrated[/green] {} tables, {} rows (load_mode={})".format(
+                stats.tables, stats.total_rows, stats.load_mode))
+            if branch_info is not None:
+                console.print("  [cyan]sandbox_branch[/cyan]: {} (mode={}, expires_in={})".format(
+                    branch_info.branch, branch_info.mode, branch_info.expires_in))
+            for tbl, n in stats.rows.items():
+                console.print("  {} -> {}".format(tbl, n))
+            for w in stats.warnings:
+                console.print("  [yellow]warn:[/yellow] {}".format(w))
+            if stats.failed_chunks:
+                console.print("[red]error:[/red] {} chunk(s) failed to load — the target is "
+                              "INCOMPLETE. Run `a2h status` then `a2h resume`.".format(stats.failed_chunks))
+                raise typer.Exit(code=1)
+            if ai_rewrite:
+                from .plsql.adapt import adapt_procedural_schema
+
+                schema_ir = src.introspect_schema(run_cfg.source.schema)
+                proc_rep = adapt_procedural_schema(run_cfg, schema_ir, reg, tgt)
+                console.print(
+                    "[cyan]ai-rewrite[/cyan]: {} verified, {} deferred (sandbox={})".format(
+                        proc_rep.routines_verified,
+                        proc_rep.routines_deferred,
+                        proc_rep.sandbox_mode or "none",
+                    )
+                )
+                if proc_rep.estimation_markdown:
+                    os.makedirs(run_cfg.options.output_dir, exist_ok=True)
+                    est_path = os.path.join(run_cfg.options.output_dir, "refactoring_estimation.md")
+                    with open(est_path, "w") as ef:
+                        ef.write(proc_rep.estimation_markdown)
+                    console.print("  wrote {}".format(est_path))
+            maybe_invalidate_proxy_cache(run_cfg)
+        finally:
+            src.close()
+            tgt.close()
 
 
 @app.command()
@@ -341,9 +441,197 @@ def report(
     config: str = CONFIG_OPT,
     fmt: str = typer.Option("text", "--format", "-f", help="text | json | html"),
     output: Optional[str] = typer.Option(None, "--output", "-o", help="Write report to a file."),
+    sharding: bool = typer.Option(False, "--sharding", help="Include HeliosProxy sharding layout recommendations."),
+    shards: int = typer.Option(2, "--shards", help="Shard count for --sharding topology preview."),
+    estimate_refactor: bool = typer.Option(False, "--estimate-refactor", help="Emit Markdown Refactoring Estimation Review for routines/triggers."),
+    app_impact: Optional[str] = typer.Option(None, "--app-impact", help="Also write migration_impact.json for CodeKB-MCP."),
 ) -> None:
     """Render the migration assessment report (alias of `assess`)."""
-    assess(config=config, fmt=fmt, output=output)
+    assess(
+        config=config,
+        fmt=fmt,
+        output=output,
+        sharding=sharding,
+        shards=shards,
+        estimate_refactor=estimate_refactor,
+        app_impact=app_impact,
+    )
+
+
+# --- cross-DB diff, subset clone, app-impact, proxy cutover & demo -----------
+@app.command()
+def diff(
+    config: str = CONFIG_OPT,
+    sample: int = typer.Option(0, "--sample", help="Rows per table to sample (0 = full table diff)."),
+    fmt: str = typer.Option("text", "--format", "-f", help="text | json | markdown | junit"),
+    output: Optional[str] = typer.Option(None, "--output", "-o", help="Write diff report to a file."),
+    emit_repair_sql: Optional[str] = typer.Option(None, "--emit-repair-sql", help="Write idempotent SQL repair statements to a file."),
+    max_errors: int = typer.Option(50, "--max-errors", help="Maximum drift rows recorded per table."),
+) -> None:
+    """Cross-database parity diff with Markdown/JUnit output and idempotent repair SQL."""
+    from .config.store import load_config
+    from .validate.diff import (
+        render_diff_json,
+        render_diff_junit,
+        render_diff_markdown,
+        render_diff_text,
+        run_diff,
+    )
+
+    cfg = load_config(config)
+    rep = run_diff(
+        cfg,
+        sample_rows=sample,
+        max_errors=max_errors,
+        emit_repair_sql=bool(emit_repair_sql),
+    )
+    renderer = {
+        "text": render_diff_text,
+        "json": render_diff_json,
+        "markdown": render_diff_markdown,
+        "junit": render_diff_junit,
+    }.get(fmt)
+    if renderer is None:
+        _fail("unknown format '{}' (text|json|markdown|junit)".format(fmt))
+    rendered = renderer(rep)
+    if output:
+        with open(output, "w") as f:
+            f.write(rendered)
+        console.print("wrote {}".format(output))
+    else:
+        console.print(rendered)
+    if emit_repair_sql and rep.repair_sql:
+        with open(emit_repair_sql, "w") as rf:
+            rf.write(rep.repair_sql)
+        console.print("wrote {}".format(emit_repair_sql))
+    raise typer.Exit(0 if rep.passed else 1)
+
+
+@app.command()
+def clone(
+    config: str = CONFIG_OPT,
+    target_nano: Optional[str] = typer.Option(None, "--target-nano", help="Override target to write an embedded .nano capsule at this path."),
+    where: Optional[List[str]] = typer.Option(None, "--where", help="Repeatable table=SQL_WHERE filter expressions."),
+    limit: Optional[int] = typer.Option(None, "--limit", help="Max rows per table."),
+    sample_pct: Optional[float] = typer.Option(None, "--sample-pct", help="Deterministic percentage of rows (0..100)."),
+    mask: Optional[List[str]] = typer.Option(None, "--mask", help="Repeatable table.column=strategy (email|name|redact|sha256|null|random_int)."),
+    seed: str = typer.Option("a2h-clone", "--seed", help="Deterministic seed for PII hashing/sampling."),
+) -> None:
+    """Create a referentially-intact, PII-masked subset in the target or a ``.nano`` capsule."""
+    from .clone import run_clone
+    from .config.store import load_config
+    from .constants import TargetDriverKind
+
+    cfg = load_config(config)
+    if target_nano:
+        cfg.target.driver = TargetDriverKind.NANO_EMBEDDED
+        cfg.target.dbname = target_nano
+    where_map = _parse_kv_flags(where, "--where")
+    mask_map = _parse_kv_flags(mask, "--mask")
+    stats = run_clone(
+        cfg,
+        where_filters=where_map,
+        limit=limit,
+        sample_pct=sample_pct,
+        masks=mask_map,
+        seed=seed,
+    )
+    console.print("[green]cloned[/green] {} tables, {} rows (load_mode={})".format(
+        stats.tables, stats.total_rows, stats.load_mode))
+    for tbl, n in stats.rows.items():
+        console.print("  {} -> {}".format(tbl, n))
+    for w in stats.warnings:
+        console.print("  [yellow]warn:[/yellow] {}".format(w))
+
+
+@app.command(name="app-impact")
+def app_impact_cmd(
+    config: str = CONFIG_OPT,
+    output: Optional[str] = typer.Option(None, "--output", "-o", help="Write JSON manifest to file (default stdout)."),
+) -> None:
+    """Analyze application code impact and emit CodeKB-MCP search queries."""
+    from .assess.impact import build_app_impact
+    from .config.store import build_source_adapter, build_type_registry, load_config
+
+    cfg = load_config(config)
+    reg = build_type_registry(cfg)
+    src = build_source_adapter(cfg)
+    src.connect()
+    try:
+        schema = src.introspect_schema(cfg.source.schema)
+        impact_data = build_app_impact(cfg, schema, reg)
+        payload = json.dumps(impact_data, indent=2)
+        if output:
+            with open(output, "w") as f:
+                f.write(payload)
+            console.print("wrote {}".format(output))
+        else:
+            console.print(payload)
+    finally:
+        src.close()
+
+
+@app.command()
+def cutover(
+    config: str = CONFIG_OPT,
+    extract_name: Optional[str] = typer.Option(None, "--extract", help="Drain this CDC extract before parity check & cutover."),
+    sample: int = typer.Option(100, "--sample", help="Sample rows per table to verify before flipping (-1 skips row check)."),
+    force: bool = typer.Option(False, "--force", help="Proceed even if lag ceiling or parity check warns."),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Inspect Proxy state and check parity without holding writes."),
+    as_json: bool = typer.Option(False, "--json", help="Print JSON output."),
+) -> None:
+    """Coordinate zero-downtime cutover behind HeliosProxy (/api/switchover + parity rollback)."""
+    from dataclasses import asdict
+
+    from .config.store import load_config
+    from .proxy.cutover import run_cutover
+
+    cfg = load_config(config)
+    rep = run_cutover(
+        cfg,
+        extract_name=extract_name,
+        sample_rows=sample,
+        force=force,
+        dry_run=dry_run,
+    )
+    if as_json:
+        console.print(json.dumps(asdict(rep), indent=2, default=str))
+    else:
+        badge = "[green]CUTOVER PASS[/green]" if rep.ok else "[red]CUTOVER FAILED[/red]"
+        console.print(
+            "{} dry_run={} mirror={} held={} released={} rolled_back={}".format(
+                badge, rep.dry_run, rep.mirror_mode, rep.held_writes, rep.released_writes, rep.rolled_back
+            )
+        )
+        for err in rep.errors:
+            console.print("  [red]{}[/red]".format(err))
+    raise typer.Exit(0 if rep.ok else 1)
+
+
+@app.command()
+def demo(
+    target_dsn: Optional[str] = typer.Option(None, "--target-dsn", help="Optional PostgreSQL / HeliosDB-Nano / HeliosProxy URL."),
+    work_dir: Optional[str] = typer.Option(None, "--dir", help="Keep artifacts in this workspace directory."),
+    keep: bool = typer.Option(False, "--keep", help="Do not delete temporary demo workspace after completion."),
+    as_json: bool = typer.Option(False, "--json", help="Print machine-readable JSON output."),
+) -> None:
+    """Run a 15-second zero-setup end-to-end live migration showcase."""
+    from .demo import run_demo
+
+    res = run_demo(target_url=target_dsn, work_dir=work_dir, keep=keep)
+    if as_json:
+        console.print(json.dumps(res, indent=2))
+    else:
+        badge = "[green]DEMO PASS[/green]" if res["ok"] else "[red]DEMO FAIL[/red]"
+        console.print(
+            "{} mode={} elapsed={}s tables={} rows={} readiness={}%".format(
+                badge, res["target_mode"], res["elapsed_sec"], res["tables"], res["total_rows"], res["readiness_pct"]
+            )
+        )
+        console.print("  validation: test={test} test-count={test_count} test-data={test_data}".format(**res["validation"]))
+        for tbl, n in res["rows"].items():
+            console.print("  {} -> {}".format(tbl, n))
+    raise typer.Exit(0 if res["ok"] else 1)
 
 
 # --- CDC (M5 spine) ----------------------------------------------------------

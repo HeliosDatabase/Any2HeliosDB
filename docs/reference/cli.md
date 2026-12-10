@@ -29,10 +29,15 @@ copy-pasteable end-to-end walkthroughs see the
 | Command | One-liner |
 |---|---|
 | `doctor` | Check the local environment: core deps + which source-DB drivers are available. |
+| `demo` | Zero-setup `<1s` end-to-end migration showcase (SQLite SaaS schema → target). |
 | `wizard` | Interactively configure source + target and run a smoke test (replaces `ora2pg.conf`). |
-| `assess` | Object inventory, type mapping, cost estimate, target gaps (read-only). |
-| `export` | Export the source schema as HeliosDB DDL to a file (does not touch the target). |
-| `migrate` | Full schema + data migration end to end (the primary command). |
+| `assess` | Object inventory, type mapping, cost estimate, sharding preview, target gaps (read-only). |
+| `export` | Export the source schema as HeliosDB DDL and optionally a validated HeliosProxy `proxy.toml`. |
+| `app-impact` | Analyze schema case/type/idiom impact and emit ready-to-run `CodeKB-MCP` queries. |
+| `migrate` | Full schema + data migration end to end (optional `--sandbox-branch` & `--ai-rewrite`). |
+| `clone` | Referentially-intact, deterministically PII-masked subsetting into a `.nano` or PG/Nano target. |
+| `diff` | Cross-DB parity diff (`text|json|markdown|junit`) with optional idempotent `--emit-repair-sql`. |
+| `cutover` | Orchestrate zero-downtime cutover behind HeliosProxy (`/api/switchover` + parity rollback). |
 | `load` | Alias that currently runs the full `migrate`. |
 | `status` | Show progress of the current/last migration run (from the manifest). |
 | `resume` | Resume an interrupted migration's data load from its manifest. |
@@ -134,6 +139,7 @@ reaches the destination.
 | `mysql` | `PyMySQL` (`.[mysql]`) | reads `information_schema`; `+mysql-replication` for binlog CDC (`.[mysql-cdc]`). |
 | `mssql` | `pyodbc` + an ODBC driver (`.[mssql]`) | SQL Server; reads `sys.*`. |
 | `postgresql` | `psycopg` (core) | a PG-wire **source** — read a PostgreSQL / HeliosDB-Nano server *out* (migrate-back). Offered directly in `a2h wizard`. |
+| `sqlite` | `sqlite3` (stdlib) | zero-dependency local SQLite 3 source (`.db`/`.sqlite`, URI, or `:memory:`). |
 | `heliosdb` | — | reserved enum for HeliosDB-as-source; use `postgresql` in practice. |
 
 | `driver` | Wire protocol | Targets | Status |
@@ -258,6 +264,10 @@ it connects and introspects the **source** only; the target is never touched.
 |---|---|---|
 | `-f`, `--format` | `text` | Output format: `text` \| `json` \| `html`. An unknown value errors. |
 | `-o`, `--output PATH` | — | Write the rendered report to a file instead of stdout (prints `wrote <path>`). |
+| `--sharding` | off | Include HeliosProxy sharding layout recommendations (`recommend_sharding`). |
+| `--shards N` | `2` | Shard count for `--sharding` topology preview. |
+| `--estimate-refactor` | off | Emit Markdown Refactoring Estimation Review for stored routines and triggers. |
+| `--app-impact PATH` | — | Also write `migration_impact.json` for `CodeKB-MCP`. |
 
 **Prints.** For `text`: an inventory (counts of tables/columns/views/sequences/
 etc.) and, per table, every column as `source_type -> target_sql`, plus the
@@ -311,6 +321,11 @@ a2h export [-c config.toml] [-o schema.sql]
 | Option | Default | Purpose |
 |---|---|---|
 | `-o`, `--output PATH` | `schema.sql` | DDL output file. |
+| `--proxy-config PATH` | — | Also emit a validated HeliosProxy `proxy.toml` `[sharding]` config. |
+| `--nodes CSV` | — | Comma-separated shard addresses (`host:port,...`) for `--proxy-config`. |
+| `--shards N` | `2` | Shard count when `--nodes` is omitted. |
+| `--listen ADDR` | `0.0.0.0:5432` | Proxy PostgreSQL listen address for `--proxy-config`. |
+| `--admin-listen ADDR` | `127.0.0.1:9090` | Proxy admin HTTP address for `--proxy-config`. |
 
 **What it writes.** In load-safe order: `CREATE TABLE`s, sequences, indexes,
 views, then foreign keys **last** (so data can load before they are enforced).
@@ -361,6 +376,10 @@ targets, chunks serialize automatically.
 | Option | Default | Purpose |
 |---|---|---|
 | `-c`, `--config PATH` | `config.toml` | Project config. |
+| `--sandbox-branch NAME` | — | Rehearse migration inside an isolated HeliosDB CoW branch (`--branch-ttl`, `--drop-branch`). |
+| `--branch-ttl TTL` | `1h` | Branch expiration TTL for `--sandbox-branch`. |
+| `--drop-branch` | off | Drop `--sandbox-branch` on completion instead of waiting for TTL expiry. |
+| `--ai-rewrite` | off | Translate and sandbox-verify stored routines/triggers via `[llm]`, writing `refactoring_estimation.md` for deferred objects. |
 
 (Tuning — `parallelism`, `batch_size`, `prefer_copy`, `preserve_case`,
 `drop_existing`, `output_dir` — lives in the config's `[options]`, not as flags.
@@ -824,6 +843,63 @@ the raw token unless `--show`), and the `mcp serve` + client `Authorization:
 Bearer` lines to copy. Clients read the token as the first `:`-field of a line.
 
 **Exit codes.** `0` on success; `1` on an unknown role.
+
+---
+
+## Additional commands (`demo`, `diff`, `clone`, `app-impact`, `cutover`)
+
+### `a2h demo`
+
+```bash
+a2h demo [--target-dsn URL] [--dir PATH] [--keep] [--json]
+```
+
+Seeds a multi-table SaaS SQLite database (`currencies`, `organizations`,
+`orders`, `order_items`) and runs `assess` + `export` (`proxy.toml` +
+`schema.sql`) + `migrate` + `test` / `test-count` / `test-data` + `app-impact`.
+Uses `heliosdb_nano` when installed or falls back to an in-process target harness
+when offline.
+
+### `a2h diff`
+
+```bash
+a2h diff [-c config.toml] [--sample 0] [-f text|json|markdown|junit] [-o PATH] [--emit-repair-sql PATH] [--max-errors 50]
+```
+
+Compares structure, row counts, and canonical per-row SHA-256 checksums across
+every table (`0` = no drift, `1` = drift detected). With `--emit-repair-sql`,
+emits FK-ordered `DELETE`, `UPDATE`, and `INSERT ... ON CONFLICT DO UPDATE`
+repair statements.
+
+### `a2h clone`
+
+```bash
+a2h clone [-c config.toml] [--target-nano PATH] [--where table=expr ...] [--limit N] [--sample-pct P] [--mask tbl.col=strategy ...] [--seed S]
+```
+
+Produces a referentially-intact, deterministically masked subset in the target
+or a portable `.nano` RocksDB capsule (`email`, `name`, `redact`, `sha256`,
+`null`, `random_int`), automatically filtering orphan child rows.
+
+### `a2h app-impact`
+
+```bash
+a2h app-impact [-c config.toml] [-o migration_impact.json]
+```
+
+Outputs identifier case changes, type-binding alerts, dialect SQL idioms, and
+ready-to-execute `CodeKB-MCP` (`helios`) queries.
+
+### `a2h cutover`
+
+```bash
+a2h cutover [-c config.toml] [--extract NAME] [--sample 100] [--force] [--dry-run] [--json]
+```
+
+Coordinates HeliosProxy write-hold (`/api/switchover`), optional final CDC
+drain, `test-count` + `test-data` parity gate, traffic flip (`/api/migration/cutover`
+when mirroring is active), cache invalidation, and automatic rollback/release on
+failure.
 
 ---
 

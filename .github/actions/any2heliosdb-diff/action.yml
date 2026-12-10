@@ -1,0 +1,79 @@
+name: "Any2HeliosDB Cross-DB Diff & Repair"
+description: "Verify row-level canonical SHA-256 parity across Oracle, MySQL, PostgreSQL, MSSQL, SQLite, HeliosDB-Nano, and HeliosProxy in CI."
+branding:
+  icon: "check-circle"
+  color: "teal"
+
+inputs:
+  config:
+    description: "Path to Any2HeliosDB project config TOML"
+    required: true
+  sample:
+    description: "Rows per table to sample (0 = full table diff)"
+    required: false
+    default: "0"
+  extras:
+    description: "Optional pip extras to install (e.g. mysql,oracle)"
+    required: false
+    default: ""
+  emit-repair-sql:
+    description: "Optional output path for idempotent repair SQL when drift is detected"
+    required: false
+    default: ""
+  package-spec:
+    description: "Package specifier to install"
+    required: false
+    default: "any2heliosdb"
+
+outputs:
+  passed:
+    description: "true when zero schema/data drift was detected"
+    value: ${{ steps.diff.outputs.passed }}
+  junit-path:
+    description: "Path to the generated JUnit XML report"
+    value: ${{ steps.diff.outputs.junit_path }}
+  repair-sql-path:
+    description: "Path to the generated SQL repair script (when requested)"
+    value: ${{ steps.diff.outputs.repair_sql_path }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Setup Python
+      uses: actions/setup-python@v5
+      with:
+        python-version: "3.11"
+
+    - name: Install Any2HeliosDB
+      shell: bash
+      run: |
+        SPEC="${{ inputs.package-spec }}"
+        if [ -n "${{ inputs.extras }}" ]; then
+          SPEC="${SPEC}[${{ inputs.extras }}]"
+        fi
+        python -m pip install --upgrade pip
+        pip install "${SPEC}"
+
+    - name: Run Cross-DB Parity Diff
+      id: diff
+      shell: bash
+      run: |
+        set +e
+        EXTRA_FLAGS=()
+        if [ -n "${{ inputs.emit-repair-sql }}" ]; then
+          EXTRA_FLAGS+=(--emit-repair-sql "${{ inputs.emit-repair-sql }}")
+          echo "repair_sql_path=${{ inputs.emit-repair-sql }}" >> "$GITHUB_OUTPUT"
+        else
+          echo "repair_sql_path=" >> "$GITHUB_OUTPUT"
+        fi
+        a2h diff -c "${{ inputs.config }}" --sample "${{ inputs.sample }}" --format markdown "${EXTRA_FLAGS[@]}" > a2h-diff-summary.md
+        DIFF_RC=$?
+        a2h diff -c "${{ inputs.config }}" --sample "${{ inputs.sample }}" --format junit --output a2h-diff-junit.xml || true
+        cat a2h-diff-summary.md >> "$GITHUB_STEP_SUMMARY"
+        echo "junit_path=a2h-diff-junit.xml" >> "$GITHUB_OUTPUT"
+        if [ "$DIFF_RC" -eq 0 ]; then
+          echo "passed=true" >> "$GITHUB_OUTPUT"
+        else
+          echo "passed=false" >> "$GITHUB_OUTPUT"
+        fi
+        exit "$DIFF_RC"

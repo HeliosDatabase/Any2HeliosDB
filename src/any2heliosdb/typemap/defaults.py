@@ -218,6 +218,62 @@ def map_postgresql_type(src: str) -> DataType:
     return DataType(K.CUSTOM, custom=src)
 
 
+def map_sqlite_type(src: str) -> DataType:
+    """Map SQLite declared column types and type affinity to HeliosDB :class:`DataType`."""
+    u = (src or "").upper().strip()
+    if not u:
+        return DataType.of(K.TEXT)
+    if u in ("BOOLEAN", "BOOL", "TINYINT(1)"):
+        return DataType.of(K.BOOLEAN)
+    if u == "UUID":
+        return DataType.of(K.UUID)
+    if u == "JSONB":
+        return DataType.of(K.JSONB)
+    if u == "JSON":
+        return DataType.of(K.JSON)
+    if u.startswith(("TIMESTAMPTZ", "TIMESTAMP WITH TIME ZONE")):
+        return DataType.of(K.TIMESTAMPTZ)
+    if u.startswith(("DATETIME", "TIMESTAMP")):
+        return DataType.of(K.TIMESTAMP)
+    if u == "DATE":
+        return DataType.of(K.DATE)
+    if u == "TIME":
+        return DataType.of(K.TIME)
+    if u in ("BIGINT", "INT8"):
+        return DataType.of(K.BIGINT)
+    if u in ("SMALLINT", "INT2", "TINYINT"):
+        return DataType.of(K.SMALLINT)
+    if u in ("INTEGER", "INT", "INT4", "MEDIUMINT"):
+        return DataType.of(K.INTEGER)
+    if u.startswith(("VARCHAR", "NVARCHAR", "CHARACTER VARYING")):
+        return DataType.varchar(_len(u, 255)) if _params(u) is not None else DataType(K.VARCHAR)
+    if u.startswith(("NCHAR", "CHAR", "CHARACTER")):
+        return DataType.char(_len(u, 1))
+    if u in ("TEXT", "CLOB"):
+        return DataType.of(K.TEXT)
+    if u in ("BLOB", "BYTEA", "BINARY") or u.startswith("VARBINARY"):
+        return DataType.of(K.BYTEA)
+    if u in ("REAL", "FLOAT4"):
+        return DataType.of(K.REAL)
+    if u in ("DOUBLE", "DOUBLE PRECISION", "FLOAT", "FLOAT8"):
+        return DataType.of(K.DOUBLE_PRECISION)
+    if u.startswith(("DECIMAL", "NUMERIC")):
+        if _params(u) is None:
+            return DataType(K.NUMERIC)
+        p, s = _pscale(u)
+        return DataType.numeric(p, s)
+    # SQLite §3.1 type affinity fallback
+    if "INT" in u:
+        return DataType.of(K.BIGINT)
+    if any(tok in u for tok in ("CHAR", "CLOB", "TEXT")):
+        return DataType.of(K.TEXT)
+    if "BLOB" in u:
+        return DataType.of(K.BYTEA)
+    if any(tok in u for tok in ("REAL", "FLOA", "DOUB")):
+        return DataType.of(K.DOUBLE_PRECISION)
+    return DataType(K.NUMERIC)
+
+
 # HeliosDB/PostgreSQL target type-name parser (for DATA_TYPE/MODIFY_TYPE overrides).
 def parse_target_type(spec: str) -> DataType:
     u = spec.upper().strip()
@@ -248,4 +304,5 @@ MAPPERS = {
     "mysql": map_mysql_type,
     "mssql": map_mssql_type,
     "postgresql": map_postgresql_type,
+    "sqlite": map_sqlite_type,
 }

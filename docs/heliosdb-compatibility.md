@@ -10,6 +10,7 @@ to an embedded `.nano` RocksDB store via `nano_embedded`. It also supports
 | Target | Recommended version | Bulk load | Notes |
 |---|---|---|---|
 | **HeliosDB-Nano (PG-wire)** | **`v5.0.1`** *(CDC floor `≥ 3.58.5`, concurrent writes `≥ 3.60.7`)* | Text & Binary `COPY` + `bulk_load_mode` | Primary Apache target. `v5.0.1` adds text + binary `COPY FROM STDIN`, `SET bulk_load_mode = true`, multi-row `ON CONFLICT`, compiled PL/pgSQL register VM, `uuidv7()`, `JSON_TABLE`, `ALTER TABLE ... ADD PRIMARY KEY`, and TTL database branches. |
+| **HeliosProxy (`v3.3.2`)** | **`v3.3.2`** | `CopySplit` text `COPY` (sharded) / `INSERT` (reference broadcast) | Sharded routing across Nano/PG primaries (`EXPLAIN (HELIOS)` auto-detected, `/*helios:shard=all*/` deletes, `/api/switchover` + `/api/migration/cutover`, `/api/sharding/what_if`, `/api/fleet/invalidate`). |
 | **HeliosDB-Nano (`nano_embedded`)** | `heliosdb-nano-embedded ≥ 5.0.1` | Batched `execute_many` + `flush` | Zero-TCP in-process writer targeting a local `.nano` directory. |
 | **Stock PostgreSQL** | **14+** (validated **16–18**) | Text & Binary `COPY` | Reference PG-wire target; native sequences and full PL/pgSQL. |
 | **MySQL 8 (migrate-back)** | **8.0+** | Batched `INSERT` | Heterogeneous target (`driver = "mysql"`). |
@@ -44,6 +45,10 @@ The practical consequences:
 - **Multi-row CDC batching.** When `batch_upsert = true`, CDC `replicat` sends
   multi-row `INSERT ... VALUES (...), (...) ON CONFLICT (...) DO UPDATE` and
   batched `DELETE` statements rather than 1 row per network round-trip.
+- **HeliosProxy sharding awareness.** When `EXPLAIN (HELIOS, FORMAT JSON) SELECT 1`
+  reports `via_proxy = true` and `proxy_sharded = true`, `PsycopgDriver` uses text
+  `COPY` for `copy_split` tables, literal `INSERT`s for `reference` / `local`
+  broadcast tables, and `/*helios:shard=all*/ DELETE` for chunk range reloads.
 
 ## Feature support per runnable target
 

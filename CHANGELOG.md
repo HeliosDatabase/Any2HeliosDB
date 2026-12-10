@@ -16,6 +16,14 @@ All notable changes to Any2HeliosDB are documented here. This project adheres to
   - Updated MCP `initialize` version negotiation (`2025-06-18`, `2025-03-26`, `2024-11-05`), added standard MCP `title` + `annotations` (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`), and enforced `additionalProperties: false` across all tool schemas.
   - Added `--tool-profile compact|full` (exposing single-tool `a2h(action, args)` + `a2h_list_actions` with per-action RBAC enforcement) and refused non-loopback HTTP binds by default unless `--allow-non-loopback` or `A2H_ALLOW_NON_LOOPBACK_HTTP=1`.
   - Added constant-time Bearer token comparison (`hmac.compare_digest`), Official MCP Registry (`server.json` + `mcp-name` ownership token), `glama.json`, `.claude-plugin/plugin.json` + `skills/any2heliosdb/SKILL.md`, and multi-arch `Dockerfile`.
+- **HeliosProxy `v3.3.2` sharding, cutover & branch rehearsal:**
+  - Auto-detected Proxy & sharding via `EXPLAIN (HELIOS, FORMAT JSON) SELECT 1`, added `SET helios.tenant` / `USE BRANCH` session pinning, forced `CopySplit` text `COPY` for sharded tables + literal `INSERT` broadcast for `reference`/`local` tables, and prefixed keyless/range `DELETE`s with `/*helios:shard=all*/`.
+  - Added `[proxy]` config (`admin_url`, `admin_token_env`, `invalidate_cache`, `sharded`), `ProxyAdminClient`, post-load/CDC cache invalidation, `a2h cutover` + MCP `cutover` with automatic parity-failure rollback, `a2h assess --sharding`, `a2h export --proxy-config`, MCP `sharding_plan`, and `a2h migrate --sandbox-branch` (`--branch-ttl`, `--drop-branch`).
+- **SQLite source, community wedges & v2.0 procedural branch rewrite:**
+  - Added zero-dependency **`sqlite`** 5th source dialect (`SQLiteAdapter` + `map_sqlite_type` + wizard/doctor support) and **`a2h demo`** (<1s zero-setup end-to-end showcase).
+  - Added standalone **`a2h diff`** (`text|json|markdown|junit`, `--emit-repair-sql`), MCP `diff`, and `.github/actions/any2heliosdb-diff/action.yml`.
+  - Added **`a2h clone`** (`--where`, `--limit`, `--sample-pct`, `--mask`, `--target-nano`) + MCP `clone` for referentially-intact PII-masked subset capsules.
+  - Added **`a2h app-impact`** (`CodeKB-MCP` query handoff) + MCP `app_impact`, and implemented the v2.0 AI procedural pipeline (`llm/backend.py`, `plsql/deps.py`, `plsql/adapt.py`, `sandbox/ephemeral.py`, `assess/estimation.py`) behind `--ai-rewrite` and `--estimate-refactor`.
 - **Assessment & UX improvements:**
   - Wired weighted `plsql.cost` construct scoring into `assess/report.py` (`routine_costs` + `readiness_pct`), added `cached_target_edition()`, and upgraded `render_html()` into a self-contained executive migration scorecard.
   - Added `--format / -f` (`text|json|html`) to `a2h report`, `postgresql` source + `mysql` / `nano_embedded` targets + `output_dir` prompt to `a2h wizard`, `mysql-replication` and `heliosdb_nano` checks to `a2h doctor`, and Python `3.13` classifier + `/llms.txt`.

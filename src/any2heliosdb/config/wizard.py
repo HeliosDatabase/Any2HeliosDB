@@ -72,7 +72,11 @@ def _prompt_source() -> SourceConfig:
         SourceDialect.MYSQL,
         SourceDialect.POSTGRESQL,
         SourceDialect.MSSQL,
+        SourceDialect.SQLITE,
     )], default="oracle"))
+    if dialect is SourceDialect.SQLITE:
+        db_path = Prompt.ask("sqlite database file", default="./source.db")
+        return SourceConfig(dialect=dialect, host="local", port=0, database=db_path, user="")
     host = Prompt.ask("host", default="127.0.0.1")
     default_ports = {
         SourceDialect.ORACLE: 1521,

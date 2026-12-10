@@ -13,7 +13,7 @@ and the optional `[data_type]`, `[modify_type]`, and `[capability]`.
 
 | Field | Type | Default | Notes |
 |---|---|---|---|
-| `dialect` | string | `oracle` | `oracle` \| `mysql` \| `postgresql` \| `mssql` — all four validated end-to-end (see the [README compatibility matrix](../../README.md#source-dialect--runnable-target-matrix)). `postgresql` reads a PostgreSQL / HeliosDB-Nano server *out* (all four dialects are offered by `a2h wizard`). |
+| `dialect` | string | `oracle` | `oracle` \| `mysql` \| `postgresql` \| `mssql` \| `sqlite` — all five validated end-to-end (see the [README compatibility matrix](../../README.md#source-dialect--runnable-target-matrix)). `postgresql` reads a PostgreSQL / HeliosDB-Nano server *out*; `sqlite` uses Python stdlib `sqlite3` (all five dialects are offered by `a2h wizard`). |
 | `host` | string | `127.0.0.1` | Source host. |
 | `port` | int | `1521` | Source port (Oracle 1521, MySQL 3306, PostgreSQL 5432, MSSQL 1433). |
 | `service_name` | string | — | **Oracle**: connect by service name (e.g. `XEPDB1`). |
@@ -51,6 +51,8 @@ put it on `LD_LIBRARY_PATH`). The env vars `A2H_ORACLE_THICK=1` and
 | `password` | string | — | Literal password (dev only). |
 | `sslmode` | string | — | e.g. `require`. Omitted when unset. |
 | `connect_timeout` | int | `10` | Seconds to wait to **establish** the target connection before failing (psycopg `connect_timeout`; the native Oracle-wire driver's `tcp_connect_timeout`). |
+| `tenant` | string | — | Optional multi-tenant isolation variable (`SET helios.tenant = '<tenant>'`) sent on PG-wire connect for `function = "tenant"` sharded tables. |
+| `branch` | string | — | Optional Nano database branch (`USE BRANCH <name>`) bound on connect (validated against `^[A-Za-z_][A-Za-z0-9_]*$`). |
 
 ## `[options]`
 
@@ -158,6 +160,38 @@ The wizard caches a subset of the smoke-test probe here (e.g. `target_edition`,
 `copy_from_stdin`, `enforces_check`, `enforces_fk`). It is **informational** — the
 real probe runs fresh at the start of every `migrate`, so a stale `[capability]`
 block never drives behavior. You can delete it safely.
+
+## `[proxy]` (HeliosProxy v3.3.2 control plane)
+
+Optional settings for sharded routing and zero-downtime `a2h cutover`:
+
+| Field | Type | Default | Notes |
+|---|---|---|---|
+| `admin_url` | string | — | HeliosProxy admin HTTP URL (e.g. `http://127.0.0.1:9090`). |
+| `admin_token_env` | string | — | Env var holding the Bearer admin token. |
+| `admin_token` | string | — | Dev literal token (redacted by MCP `list_config`). |
+| `hold_ms` | int | `5000` | Cutover write-hold duration passed to `/api/migration/cutover`. |
+| `max_lag_bytes` | int | `0` | Optional preflight CDC lag ceiling (`0` = no limit). |
+| `invalidate_cache` | bool | `false` | Issue best-effort `POST /api/fleet/invalidate` after `migrate` / `replicat` / `cutover`. |
+| `sharded` | bool | — | Omit for automatic `EXPLAIN (HELIOS)` detection; set `true`/`false` to force. |
+
+## `[llm]` (procedural branch rewrite for `--ai-rewrite`)
+
+| Field | Type | Default | Notes |
+|---|---|---|---|
+| `provider` | string | `"ollama"` | `ollama` (`/api/chat`) or `openai` (`/v1/chat/completions`). |
+| `base_url` | string | `"http://127.0.0.1:11434"` | Endpoint base URL. |
+| `model` | string | `"qwen2.5-coder:7b"` | Model identifier. |
+| `api_key_env` | string | — | Env var for Bearer API key (recommended). |
+| `api_key` | string | — | Dev literal API key (redacted by MCP `list_config`). |
+| `max_attempts` | int | `3` | Retry budget per routine/trigger inside the ephemeral sandbox. |
+| `timeout_sec` | int | `60` | HTTP request timeout in seconds. |
+| `temperature` | float | `0.1` | Sampling temperature. |
+
+## `[mask]` (deterministic PII masking for `a2h clone`)
+
+Keys map `<table.column>` (case-insensitive) to a masking strategy:
+`email`, `name`, `redact`, `sha256`, `null`, or `random_int`.
 
 ## Password handling (env vars)
 
