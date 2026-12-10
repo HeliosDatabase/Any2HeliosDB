@@ -57,7 +57,8 @@ class LoadStats:
 class ResumableLoader:
     def __init__(self, cfg, schema, manifest_path, run_id, parallelism=4,
                  use_copy=True, preserve_case=False, fresh=False,
-                 concurrent_writes=True, batch_size=1000, chunks_per_worker=2):
+                 concurrent_writes=True, batch_size=1000, chunks_per_worker=2,
+                 capabilities=None):
         self.cfg = cfg
         self.schema = schema
         self.manifest_path = manifest_path
@@ -85,6 +86,9 @@ class ResumableLoader:
         # so a parallel load there would hang forever (the serial-retry mop-up
         # would never be reached). When False the load is serial from the start.
         self.concurrent_writes = bool(concurrent_writes)
+        # Probed capability matrix carried from orchestrator so per-chunk targets
+        # know whether binary COPY, bulk_load_mode, and batch_upsert apply.
+        self.capabilities = capabilities
         # fresh=True (a drop_existing migrate) clears prior chunk state so the
         # recreated tables are reloaded instead of skipped as already-LOADED.
         self.fresh = fresh
@@ -389,6 +393,8 @@ class ResumableLoader:
             # can't make this chunk inconsistent with the rest of the load.
             src.use_snapshot(man.get_snapshot(self.run_id))
             tgt.connect()
+            if self.capabilities is not None:
+                tgt.capabilities = self.capabilities
             man.set_chunk_state(self.run_id, table_fqn, chunk.chunk_id, M.IN_PROGRESS, bump_attempt=True)
             tname = table.target_name(self.preserve_case)
             tw = chunk.target_where(self.preserve_case)

@@ -38,7 +38,10 @@ def _col_type(table: Table, column, registry: Optional[TypeRegistry]) -> str:
 
 
 def render_create_table(
-    table: Table, registry: Optional[TypeRegistry] = None, preserve_case: bool = False
+    table: Table,
+    registry: Optional[TypeRegistry] = None,
+    preserve_case: bool = False,
+    prefer_uuidv7: bool = False,
 ) -> str:
     lines: List[str] = []
     for col in table.columns:
@@ -47,7 +50,13 @@ def render_create_table(
             piece += " NOT NULL"
         if col.default is not None:
             piece += " DEFAULT {}".format(
-                _translate_default(col.default, col.data_type, preserve_case))
+                _translate_default(
+                    col.default,
+                    col.data_type,
+                    preserve_case,
+                    prefer_uuidv7=prefer_uuidv7,
+                )
+            )
         lines.append(piece)
     if table.primary_key and table.primary_key.columns:
         pk = ", ".join(ident(c, preserve_case) for c in table.primary_key.columns)
@@ -72,15 +81,19 @@ _ORA_NEXTVAL = re.compile(
     re.IGNORECASE)
 
 
-def _translate_default(default: str, data_type: Optional[DataType] = None,
-                       preserve_case: bool = False) -> str:
+def _translate_default(
+    default: str,
+    data_type: Optional[DataType] = None,
+    preserve_case: bool = False,
+    prefer_uuidv7: bool = False,
+) -> str:
     d = default.strip()
     up = d.upper()
     # The few always-safe Oracle->PG default rewrites.
     if up in ("SYSDATE", "SYSTIMESTAMP", "CURRENT_TIMESTAMP"):
         return "CURRENT_TIMESTAMP"
     if up in ("SYS_GUID()", "SYS_GUID"):
-        return "gen_random_uuid()"
+        return "uuidv7()" if prefer_uuidv7 else "gen_random_uuid()"
     # Oracle `[schema.]seq.NEXTVAL` -> nextval('seq'). The seq name is lowercased
     # to match how CREATE SEQUENCE renders it under the default (preserve_case off);
     # without this, PG/Nano reject a verbatim `DEFAULT SEQ.NEXTVAL`.

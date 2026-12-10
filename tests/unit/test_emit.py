@@ -79,3 +79,6 @@ def test_boolean_default_is_translated_to_a_boolean_literal():
     assert "deleted BOOLEAN DEFAULT false" in sql
     assert "flag BOOLEAN DEFAULT true" in sql
     assert "n DECIMAL(3, 0) DEFAULT 1" in sql
+
+    uuidv7_tbl = Table(name="u", columns=[Column("id", DataType.of(K.UUID), default="SYS_GUID()")])
+    assert "id UUID DEFAULT uuidv7()" in ddl.render_create_table(uuidv7_tbl, prefer_uuidv7=True)

@@ -19,13 +19,26 @@ reports which path it took.
 """
 from __future__ import annotations
 
+import ipaddress
 import json
+import os
 import sys
 from typing import Any, Dict, List, Optional, Union
 
 from .auth import AuthError, Principal, Role, TokenAuthenticator
 from .protocol import INTERNAL_ERROR, PARSE_ERROR, Dispatcher, _error
 from .tools import ToolRegistry, build_catalog
+
+
+def is_loopback_host(host: str) -> bool:
+    """Return True iff *host* resolves strictly to the local loopback interface."""
+    h = (host or "").strip().lower()
+    if h in ("127.0.0.1", "localhost", "::1", "[::1]"):
+        return True
+    try:
+        return ipaddress.ip_address(h.strip("[]")).is_loopback
+    except ValueError:
+        return False
 
 
 def sdk_available() -> bool:
@@ -181,19 +194,34 @@ def serve_stdio(registry: ToolRegistry, principal: Principal,
 
 
 # --- entrypoint --------------------------------------------------------------
-def serve(transport: str = "http", host: str = "127.0.0.1", port: int = 8080,
-          tokens: Optional[str] = None, tokens_file: Optional[str] = None,
-          stdio_role: str = "admin", registry: Optional[ToolRegistry] = None) -> Dict[str, Any]:
+def serve(
+    transport: str = "http",
+    host: str = "127.0.0.1",
+    port: int = 8080,
+    tokens: Optional[str] = None,
+    tokens_file: Optional[str] = None,
+    stdio_role: str = "admin",
+    registry: Optional[ToolRegistry] = None,
+    tool_profile: str = "full",
+    allow_non_loopback: bool = False,
+) -> Dict[str, Any]:
     """Start the MCP server on the chosen transport. Blocks until interrupted.
 
     Returns a small info dict (used by the CLI to print what it started); for
     the blocking transports this only returns after shutdown.
     """
-    registry = registry or build_catalog()
+    from ..errors import ConfigError
+
+    prof = (tool_profile or "full").strip().lower()
+    if prof not in ("full", "compact"):
+        raise ConfigError("unknown tool profile '{}' (full|compact)".format(tool_profile))
+
+    registry = registry or build_catalog(profile=prof)
     auth = TokenAuthenticator.from_env(tokens, tokens_file)
     info: Dict[str, Any] = {
         "transport": transport,
         "sdk_path": "fastmcp" if sdk_available() else "builtin-jsonrpc",
+        "tool_profile": prof,
         "tools": registry.names(),
         "tokens_configured": len(auth),
     }
@@ -208,15 +236,24 @@ def serve(transport: str = "http", host: str = "127.0.0.1", port: int = 8080,
 
     if transport == "http":
         if len(auth) == 0:
-            from ..errors import ConfigError
-
             raise ConfigError(
                 "no tokens configured for HTTP transport — set A2H_MCP_TOKENS "
                 "(token:role,...) or A2H_MCP_TOKENS_FILE / --tokens-file")
+        if not is_loopback_host(host):
+            env_allow = os.environ.get("A2H_ALLOW_NON_LOOPBACK_HTTP") == "1"
+            if not (allow_non_loopback or env_allow):
+                raise ConfigError(
+                    "refusing to bind MCP HTTP server to non-loopback address {!r} without "
+                    "explicit opt-in — bind 127.0.0.1 behind a TLS proxy, or pass "
+                    "--allow-non-loopback / A2H_ALLOW_NON_LOOPBACK_HTTP=1".format(host)
+                )
+            print(
+                "WARNING: binding plaintext HTTP MCP server to non-loopback host {}; "
+                "terminate TLS in front of this socket.".format(host),
+                file=sys.stderr,
+            )
         info.update({"host": host, "port": port})
         serve_http(host, port, registry, auth)
         return info
-
-    from ..errors import ConfigError
 
     raise ConfigError("unknown transport '{}' (http|stdio)".format(transport))

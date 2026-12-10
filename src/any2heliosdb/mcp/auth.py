@@ -16,6 +16,7 @@ role required; :func:`Role.can` answers whether a caller's role clears that bar.
 """
 from __future__ import annotations
 
+import hmac
 import os
 import secrets
 from dataclasses import dataclass
@@ -170,10 +171,16 @@ class TokenAuthenticator:
 
     def authenticate(self, token: str) -> Principal:
         """Resolve a raw token to a :class:`Principal` or raise :class:`AuthError`."""
-        role = self._tokens.get(token)
-        if role is None:
+        matched_role: Optional[Role] = None
+        matched_token = ""
+        tb = token.encode("utf-8")
+        for cand_token, cand_role in self._tokens.items():
+            if hmac.compare_digest(tb, cand_token.encode("utf-8")):
+                matched_role = cand_role
+                matched_token = cand_token
+        if matched_role is None:
             raise AuthError("invalid or unknown token")
-        return Principal(role=role, token_id=_fingerprint(token))
+        return Principal(role=matched_role, token_id=_fingerprint(matched_token))
 
     def authenticate_header(self, authorization: Optional[str]) -> Principal:
         """Convenience: extract the bearer token then authenticate it."""

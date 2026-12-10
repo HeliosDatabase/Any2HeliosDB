@@ -17,6 +17,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from ..constants import Edition
 from .base import CapabilityMatrix, detect_edition, supports_concurrent_writes
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
@@ -26,6 +27,8 @@ _PREFIX = "_a2h_probe_"
 _OBJECTS = [
     ("table", _PREFIX + "cp"),
     ("table", _PREFIX + "oc"),
+    ("table", _PREFIX + "bup"),
+    ("table", _PREFIX + "apk"),
     ("table", _PREFIX + "rt"),
     ("table", _PREFIX + "chk"),
     ("table", _PREFIX + "mg"),
@@ -71,7 +74,7 @@ def _probe_multi_statement_txn(conn: "psycopg.Connection") -> bool:
         conn.autocommit = False
         # (1) a rolled-back write must vanish.
         with conn.cursor() as c:
-            c.execute("INSERT INTO {} VALUES (1)".format(tbl))
+            c.execute("INSERT INTO {} (n) VALUES (1)".format(tbl))
         conn.rollback()
         with conn.cursor() as c:
             c.execute("SELECT count(*) FROM {}".format(tbl))
@@ -79,12 +82,13 @@ def _probe_multi_statement_txn(conn: "psycopg.Connection") -> bool:
             after_rollback = row[0] if row else None
         # (2) a committed write must land.
         with conn.cursor() as c:
-            c.execute("INSERT INTO {} VALUES (2)".format(tbl))
+            c.execute("INSERT INTO {} (n) VALUES (2)".format(tbl))
         conn.commit()
         with conn.cursor() as c:
             c.execute("SELECT count(*) FROM {}".format(tbl))
             row = c.fetchone()
             after_commit = row[0] if row else None
+        conn.rollback()
         return after_rollback == 0 and after_commit == 1
     except Exception:
         try:
@@ -94,6 +98,8 @@ def _probe_multi_statement_txn(conn: "psycopg.Connection") -> bool:
         return False
     finally:
         try:
+            if not getattr(conn, "autocommit", True) and hasattr(conn, "rollback"):
+                conn.rollback()
             conn.autocommit = True
             with conn.cursor() as c:
                 c.execute("DROP TABLE IF EXISTS {}".format(tbl))
@@ -141,6 +147,11 @@ def probe_capabilities(conn: "psycopg.Connection", banner: str) -> CapabilityMat
         # Scalar / system functions
         cm.has_version_function = attempt("SELECT version()", fetch=True)
         cm.gen_random_uuid = attempt("SELECT gen_random_uuid()", fetch=True)
+        cm.uuidv7 = attempt("SELECT uuidv7()", fetch=True)
+        cm.json_table = attempt(
+            "SELECT * FROM JSON_TABLE('[{\"a\":1}]', '$[*]' COLUMNS (a int PATH '$.a')) AS jt",
+            fetch=True,
+        )
 
         # COPY FROM STDIN (text) — the bulk fast path
         cm.copy_from_stdin = copy_attempt(
@@ -148,29 +159,45 @@ def probe_capabilities(conn: "psycopg.Connection", banner: str) -> CapabilityMat
             "COPY {}cp (n, s) FROM STDIN".format(_PREFIX),
         )
         if cm.copy_from_stdin:
-            # Binary COPY (expected unsupported on HeliosDB today)
+            # Binary COPY (probed with FORMAT binary)
             try:
                 with conn.cursor() as c:
                     c.execute("DROP TABLE IF EXISTS {}cp".format(_PREFIX))
                     c.execute("CREATE TABLE {}cp (n int, s text)".format(_PREFIX))
                     with c.copy("COPY {}cp (n, s) FROM STDIN WITH (FORMAT binary)".format(_PREFIX)) as cp:
+                        if hasattr(cp, "set_types"):
+                            cp.set_types([23, 25])
                         cp.write_row((1, "x"))
                 cm.copy_binary = True
             except Exception:
                 cm.copy_binary = False
         attempt("DROP TABLE IF EXISTS {}cp".format(_PREFIX))
 
-        # ON CONFLICT upsert
+        # ON CONFLICT upsert & batched multi-row upsert
         if attempt("CREATE TABLE {}oc (id int PRIMARY KEY)".format(_PREFIX)):
             cm.on_conflict = attempt(
-                "INSERT INTO {}oc VALUES (1) ON CONFLICT DO NOTHING".format(_PREFIX)
+                "INSERT INTO {}oc (id) VALUES (1) ON CONFLICT DO NOTHING".format(_PREFIX)
             )
         attempt("DROP TABLE IF EXISTS {}oc".format(_PREFIX))
+
+        if cm.on_conflict and cm.edition is not Edition.LITE:
+            if attempt("CREATE TABLE {}bup (id int PRIMARY KEY, v text)".format(_PREFIX)):
+                cm.batch_upsert = attempt(
+                    "INSERT INTO {}bup (id, v) VALUES (1, 'a'), (2, 'b') "
+                    "ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v".format(_PREFIX)
+                )
+            attempt("DROP TABLE IF EXISTS {}bup".format(_PREFIX))
+
+        # Post-load ADD PRIMARY KEY on populated table (Nano 5.0+)
+        if attempt("CREATE TABLE {}apk (id int NOT NULL)".format(_PREFIX)):
+            if attempt("INSERT INTO {}apk (id) VALUES (1)".format(_PREFIX)):
+                cm.alter_add_pk = attempt("ALTER TABLE {}apk ADD PRIMARY KEY (id)".format(_PREFIX))
+        attempt("DROP TABLE IF EXISTS {}apk".format(_PREFIX))
 
         # RETURNING
         if attempt("CREATE TABLE {}rt (id int)".format(_PREFIX)):
             cm.returning = attempt(
-                "INSERT INTO {}rt VALUES (1) RETURNING id".format(_PREFIX), fetch=True
+                "INSERT INTO {}rt (id) VALUES (1) RETURNING id".format(_PREFIX), fetch=True
             )
         attempt("DROP TABLE IF EXISTS {}rt".format(_PREFIX))
 
@@ -197,6 +224,17 @@ def probe_capabilities(conn: "psycopg.Connection", banner: str) -> CapabilityMat
             cm.materialized_views = True
         attempt("DROP MATERIALIZED VIEW IF EXISTS {}mv".format(_PREFIX))
 
+        # Expiring Copy-on-Write Database Branches (Nano 5.0+)
+        if cm.edition is Edition.NANO:
+            attempt("DROP DATABASE BRANCH IF EXISTS {}br".format(_PREFIX))
+            try:
+                cm.database_branches = attempt(
+                    "CREATE DATABASE BRANCH {}br FROM main "
+                    "WITH (expires_in = '60s', label = 'a2h_probe')".format(_PREFIX)
+                )
+            finally:
+                attempt("DROP DATABASE BRANCH IF EXISTS {}br".format(_PREFIX))
+
         # Multi-statement transaction atomicity: the CDC replicat's per-source-txn
         # atomic apply gates on this. A rolled-back write MUST leave no row, and a
         # committed write MUST land — probed live (the Apache editions' PG-wire
@@ -209,7 +247,7 @@ def probe_capabilities(conn: "psycopg.Connection", banner: str) -> CapabilityMat
 
         # CHECK enforcement: a violating insert must be rejected
         if attempt("CREATE TABLE {}chk (n int CHECK (n > 0))".format(_PREFIX)):
-            inserted_bad = attempt("INSERT INTO {}chk VALUES (-1)".format(_PREFIX))
+            inserted_bad = attempt("INSERT INTO {}chk (n) VALUES (-1)".format(_PREFIX))
             cm.enforces_check = not inserted_bad
         attempt("DROP TABLE IF EXISTS {}chk".format(_PREFIX))
 
@@ -219,7 +257,9 @@ def probe_capabilities(conn: "psycopg.Connection", banner: str) -> CapabilityMat
             "CREATE TABLE {0}chld (id int, pid int REFERENCES {0}par(id))".format(_PREFIX)
         )
         if par_ok and chld_ok:
-            inserted_orphan = attempt("INSERT INTO {}chld VALUES (1, 999)".format(_PREFIX))
+            inserted_orphan = attempt(
+                "INSERT INTO {}chld (id, pid) VALUES (1, 999)".format(_PREFIX)
+            )
             cm.enforces_fk = not inserted_orphan
         attempt("DROP TABLE IF EXISTS {}chld CASCADE".format(_PREFIX))
         attempt("DROP TABLE IF EXISTS {}par CASCADE".format(_PREFIX))
@@ -231,15 +271,20 @@ def probe_capabilities(conn: "psycopg.Connection", banner: str) -> CapabilityMat
     cm.accepts = {
         "version": cm.has_version_function,
         "gen_random_uuid": cm.gen_random_uuid,
+        "uuidv7": cm.uuidv7,
+        "json_table": cm.json_table,
         "copy_from_stdin": cm.copy_from_stdin,
         "copy_binary": cm.copy_binary,
         "concurrent_writes": cm.concurrent_writes,
         "multi_statement_txn": cm.multi_statement_txn,
         "on_conflict": cm.on_conflict,
+        "batch_upsert": cm.batch_upsert,
+        "alter_add_pk": cm.alter_add_pk,
         "returning": cm.returning,
         "merge": cm.merge,
         "plpgsql_control_flow": cm.plpgsql_control_flow,
         "materialized_views": cm.materialized_views,
+        "database_branches": cm.database_branches,
         "enforces_check": cm.enforces_check,
         "enforces_fk": cm.enforces_fk,
     }

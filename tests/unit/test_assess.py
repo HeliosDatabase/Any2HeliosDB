@@ -170,3 +170,80 @@ def test_gap_report_is_normalized_into_report():
     assert report.gaps[0]["severity"] == "blocker"
     # And it stays JSON-serializable end to end.
     json.loads(render_json(report))
+
+
+def test_cost_scorer_weights_routine_body_constructs():
+    registry = TypeRegistry(SourceDialect.ORACLE)
+    schema = Schema(
+        name="HR",
+        routines=[
+            Routine(
+                name="COMPLEX_SYNC",
+                kind=RoutineKind.PROCEDURE,
+                body="DECLARE CURSOR c IS SELECT 1; BEGIN EXECUTE IMMEDIATE 'x'; EXCEPTION WHEN OTHERS THEN NULL; END;",
+            ),
+        ],
+    )
+    report = build_report(schema, registry, edition=Edition.NANO)
+    # cursor(2) + execute immediate(3) + exception(2) = 7 units -> 0.35 + base 0.25 = 0.60
+    assert report.routine_costs == [
+        {"name": "COMPLEX_SYNC", "kind": "procedure", "units": 7, "person_days": 0.6}
+    ]
+    assert report.cost_person_days == 0.6
+    html = render_html(report)
+    assert "COMPLEX_SYNC" in html
+    assert "Any2HeliosDB Migration Scorecard" in html
+
+
+def test_cached_target_edition_and_cli_report_formats(tmp_path):
+    from types import SimpleNamespace
+    from typer.testing import CliRunner
+
+    from any2heliosdb.assess.report import cached_target_edition
+    from any2heliosdb.cli import app
+    from any2heliosdb.constants import TargetDriverKind
+
+    assert cached_target_edition(
+        SimpleNamespace(capability={"target_edition": "nano"}, target=SimpleNamespace(driver=TargetDriverKind.PSYCOPG))
+    ) is Edition.NANO
+    assert cached_target_edition(
+        SimpleNamespace(capability={}, target=SimpleNamespace(driver=TargetDriverKind.NANO_EMBEDDED))
+    ) is Edition.NANO
+    assert cached_target_edition(
+        SimpleNamespace(capability={}, target=SimpleNamespace(driver=TargetDriverKind.PSYCOPG))
+    ) is Edition.UNKNOWN
+
+    # Exercise `a2h report --format json|html` with a stubbed source adapter.
+    cfg_file = tmp_path / "cfg.toml"
+    cfg_file.write_text(
+        '[source]\ndialect = "oracle"\nhost = "h"\nuser = "u"\nservice_name = "S"\nschema = "HR"\n'
+        '[target]\ndriver = "psycopg"\nhost = "t"\ndbname = "db"\n'
+        '[capability]\ntarget_edition = "nano"\n'
+    )
+    out_json = tmp_path / "out.json"
+    out_html = tmp_path / "out.html"
+
+    class _FakeSrc:
+        def connect(self):
+            pass
+
+        def close(self):
+            pass
+
+        def introspect_schema(self, s):
+            return _two_table_schema()
+
+    import any2heliosdb.config.store as store
+    orig_build = store.build_source_adapter
+    store.build_source_adapter = lambda cfg: _FakeSrc()
+    try:
+        runner = CliRunner()
+        r1 = runner.invoke(app, ["report", "-c", str(cfg_file), "-f", "json", "-o", str(out_json)])
+        assert r1.exit_code == 0, r1.output
+        parsed = json.loads(out_json.read_text())
+        assert parsed["edition"] == "nano"
+        r2 = runner.invoke(app, ["report", "-c", str(cfg_file), "-f", "html", "-o", str(out_html)])
+        assert r2.exit_code == 0, r2.output
+        assert "Any2HeliosDB Migration Scorecard" in out_html.read_text()
+    finally:
+        store.build_source_adapter = orig_build

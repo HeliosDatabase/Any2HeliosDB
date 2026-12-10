@@ -365,3 +365,122 @@ def test_apply_seam_outside_txn_uses_own_transaction_scope():
     d.delete_keys("t", ["id"], [(2,)])
     assert d._conn.tx_entered == 2        # one committing scope per call
     assert d._conn.commits == 0           # conn.transaction() handles its own commit
+
+
+# --- Nano v5.0.1 upgrades: binary COPY, bulk_load_mode, batch_upsert --------
+
+
+class _ColDesc:
+    def __init__(self, type_code):
+        self.type_code = type_code
+
+
+class _BinaryFakeCursor(_FakeCursor):
+    def __init__(self, oids, rowcounts=None):
+        super().__init__(rowcounts)
+        self._oids = list(oids)
+        self.set_types_calls = []
+
+    def execute(self, query, params=None):
+        q = _render(query)
+        self.sql.append(q)
+        self.params.append(params)
+        if q.startswith("SELECT ") and q.endswith(" LIMIT 0"):
+            self.description = [_ColDesc(oid) for oid in self._oids]
+        else:
+            self.rowcount = self._rc[self._i] if self._i < len(self._rc) else 1
+            self._i += 1
+
+    def copy(self, stmt):
+        self.copies.append(_render(stmt))
+        outer = self
+
+        class _CP:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def set_types(self, types):
+                outer.set_types_calls.append(list(types))
+
+            def write_row(self, row):
+                outer.written.append(tuple(row))
+
+        return _CP()
+
+
+class _BinaryFakeConn(_FakeConn):
+    def __init__(self, oids, rowcounts=None):
+        self._cur = _BinaryFakeCursor(oids, rowcounts)
+        self.autocommit = True
+
+
+def test_copy_rows_auto_uses_binary_copy_with_set_types_and_nano_gucs():
+    from any2heliosdb.constants import Edition
+    from any2heliosdb.target.base import CapabilityMatrix
+
+    d = PsycopgDriver(TargetDsn(), copy_format="auto", bulk_load_gucs=True)
+    # bool(16), int4(23), numeric(1700), text(25), bytea(17)
+    d._conn = _BinaryFakeConn([16, 23, 1700, 25, 17])
+    d.capabilities = CapabilityMatrix(edition=Edition.NANO, copy_from_stdin=True, copy_binary=True)
+
+    rows = [(1, Decimal("42"), 12.5, ["a", "b"], bytearray(b"xy"))]
+    n = d.copy_rows("hr.t", ["ok", "cnt", "amt", "tags", "raw"], rows)
+
+    assert n == 1
+    assert _cur(d).copies == [
+        "COPY hr.t (ok, cnt, amt, tags, raw) FROM STDIN WITH (FORMAT binary)"
+    ]
+    assert _cur(d).set_types_calls == [[16, 23, 1700, 25, 17]]
+    assert _cur(d).written == [(True, 42, Decimal("12.5"), "{a,b}", b"xy")]
+    # bulk_load_mode + fk_validation GUCs set before txn and reset in finally
+    assert "SET bulk_load_mode = true" in _cur(d).sql
+    assert "SET bulk_load_mode = false" in _cur(d).sql
+    assert "SET helios.fk_validation = 'off'" in _cur(d).sql
+    assert "SET helios.fk_validation = 'on'" in _cur(d).sql
+
+
+def test_copy_rows_auto_falls_back_to_text_for_non_binary_safe_oids():
+    from any2heliosdb.constants import Edition
+    from any2heliosdb.target.base import CapabilityMatrix
+
+    d = PsycopgDriver(TargetDsn(), copy_format="auto", bulk_load_gucs=False)
+    d._conn = _BinaryFakeConn([23, 1009])  # 1009 = text[] array OID (not in _BINARY_SAFE_OIDS)
+    d.capabilities = CapabilityMatrix(edition=Edition.POSTGRES, copy_from_stdin=True, copy_binary=True)
+
+    d.copy_rows("t", ["id", "arr"], [(1, ["a"])])
+    assert _cur(d).copies == ["COPY t (id, arr) FROM STDIN"]
+    assert _cur(d).set_types_calls == []
+
+
+def test_copy_rows_respects_copy_format_text():
+    from any2heliosdb.target.base import CapabilityMatrix
+
+    d = PsycopgDriver(TargetDsn(), copy_format="text")
+    d._conn = _BinaryFakeConn([23])
+    d.capabilities = CapabilityMatrix(copy_from_stdin=True, copy_binary=True)
+    d.copy_rows("t", ["id"], [(1,)])
+    assert _cur(d).copies == ["COPY t (id) FROM STDIN"]
+    assert _cur(d).sql == []  # no OID inspection needed when text is forced
+
+
+def test_upsert_and_delete_keys_batch_when_batch_upsert_enabled():
+    from any2heliosdb.target.base import CapabilityMatrix
+
+    d = _driver([1, 2, 2])
+    d.capabilities = CapabilityMatrix(on_conflict=True, batch_upsert=True)
+
+    n = d.upsert("t", ["id"], ["id", "v"], [(1, "a"), (2, "b"), (3, "c")])
+    assert n == 3
+    assert len(_cur(d).sql) == 1
+    assert "VALUES (1, 'a'), (2, 'b'), (3, 'c')" in _cur(d).sql[0]
+
+    del1 = d.delete_keys("t", ["id"], [(1,), (2,)])
+    assert del1 == 2
+    assert _cur(d).sql[-1] == 'DELETE FROM t WHERE "id" IN (1, 2)'
+
+    del2 = d.delete_keys("t", ["a", "b"], [(1, 2), (3, 4)])
+    assert del2 == 2
+    assert _cur(d).sql[-1] == 'DELETE FROM t WHERE ("a" = 1 AND "b" = 2) OR ("a" = 3 AND "b" = 4)'

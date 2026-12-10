@@ -63,6 +63,8 @@ class CapabilityMatrix:
     returning: bool = False
     on_conflict: bool = False
     merge: bool = False
+    batch_upsert: bool = False
+    alter_add_pk: bool = False
     # Whether the target services concurrent write transactions. The Apache
     # editions (Nano/Lite) do not: a second concurrent writer *blocks* (it does
     # not error) until the first commits, which would hang the loader's parallel
@@ -78,11 +80,14 @@ class CapabilityMatrix:
     # which the Apache editions block on; a single replicat's own BEGIN/COMMIT is a
     # different question answered by this probe).
     multi_statement_txn: bool = False
-    # Functions / procedural
+    # Functions / procedural / branching
     has_version_function: bool = False
     gen_random_uuid: bool = False
+    uuidv7: bool = False
+    json_table: bool = False
     plpgsql_control_flow: bool = False
     materialized_views: bool = False
+    database_branches: bool = False
     # Constraint enforcement (Lite historically parse-only)
     enforces_check: bool = False
     enforces_fk: bool = False
@@ -125,7 +130,31 @@ def detect_edition(banner: str) -> Edition:
 # write-conflict 60s-stall fix). Older Nano — and Lite, which still lacks it —
 # must serialize the parallel load.
 _NANO_CONCURRENT_WRITES_MIN = (3, 60, 7)
+_NANO_BANNER_VER_RE = re.compile(
+    r"heliosdb[\s_-]+nano\s+v?(\d+)\.(\d+)\.(\d+)", re.IGNORECASE
+)
 _SEMVER_RE = re.compile(r"(\d+)\.(\d+)\.(\d+)")
+
+
+def parse_nano_version(banner: str) -> Optional[Tuple[int, int, int]]:
+    """Extract Nano's ``(major, minor, patch)`` semver tuple from *banner*.
+
+    Anchors explicitly to ``HeliosDB Nano X.Y.Z`` so a leading PostgreSQL
+    compatibility prefix (e.g. ``16.0.1 (HeliosDB Nano 5.0.1)``) never shadows
+    Nano's own version. Falls back to the bare semver regex only when the banner
+    does not mention HeliosDB/Nano.
+    """
+    s = banner or ""
+    m = _NANO_BANNER_VER_RE.search(s)
+    if m:
+        return (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+    low = s.lower()
+    if "helios" in low or "nano" in low:
+        return None
+    m2 = _SEMVER_RE.search(s)
+    if not m2:
+        return None
+    return (int(m2.group(1)), int(m2.group(2)), int(m2.group(3)))
 
 
 def supports_concurrent_writes(edition: Edition, server_version: str = "") -> bool:
@@ -145,10 +174,10 @@ def supports_concurrent_writes(edition: Edition, server_version: str = "") -> bo
     if edition is Edition.LITE:
         return False
     if edition is Edition.NANO:
-        m = _SEMVER_RE.search(server_version or "")
-        if not m:
+        ver = parse_nano_version(server_version or "")
+        if ver is None:
             return False
-        return tuple(int(g) for g in m.groups()) >= _NANO_CONCURRENT_WRITES_MIN
+        return ver >= _NANO_CONCURRENT_WRITES_MIN
     if edition is Edition.UNKNOWN:
         return False
     return True

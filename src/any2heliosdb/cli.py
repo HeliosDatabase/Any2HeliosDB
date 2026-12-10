@@ -22,7 +22,7 @@ app = typer.Typer(
     add_completion=False,
     no_args_is_help=True,
     pretty_exceptions_enable=False,  # we render our own friendly errors in main()
-    help="Migrate Oracle / MySQL / SQL Server into HeliosDB (a modern Ora2Pg successor).",
+    help="Migrate Oracle / MySQL / PostgreSQL / SQL Server into HeliosDB-Nano or stock PostgreSQL (a modern Ora2Pg successor).",
 )
 console = Console()
 CONFIG_OPT = typer.Option("config.toml", "--config", "-c", help="Project config TOML.")
@@ -93,8 +93,10 @@ def doctor() -> None:
 
     check("psycopg", "psycopg (v3)", "target: PG-wire driver [core]")
     check("oracledb", "oracledb", "source: Oracle / native target [extra: oracle]")
-    check("pymysql", "pymysql", "source: MySQL [extra: mysql]")
+    check("pymysql", "pymysql", "source: MySQL / mysql target [extra: mysql]")
+    check("pymysqlreplication", "mysql-replication", "CDC: MySQL binlog capture [extra: mysql-cdc]")
     check("pyodbc", "pyodbc", "source: SQL Server [extra: mssql]")
+    check("heliosdb_nano", "heliosdb_nano", "target/manifest: embedded Nano [extra: nano-embedded]")
     check("typer", "typer", "CLI [core]")
     check("rich", "rich", "CLI UX [core]")
     console.print(table)
@@ -118,7 +120,7 @@ def assess(
     """Assess the migration: object inventory, type mapping, cost estimate, target gaps."""
     from .config.store import build_source_adapter, build_type_registry, load_config
     from .assess import render
-    from .assess.report import build_report
+    from .assess.report import build_report, cached_target_edition
     from .plsql.procedural import build_procedural_gaps
 
     cfg = load_config(config)
@@ -127,10 +129,14 @@ def assess(
     try:
         schema = src.introspect_schema(cfg.source.schema)
         # Procedural/advanced objects (routines, triggers, mviews, partitions) are
-        # surfaced as gaps so the report counts + recommends them (v1.0.0 does not
-        # auto-translate them; `export` writes their source to a .review.sql).
+        # surfaced as gaps so the report counts + recommends them (`export` writes
+        # their source to a .review.sql).
         report = build_report(
-            schema, build_type_registry(cfg), gap_report=build_procedural_gaps(schema))
+            schema,
+            build_type_registry(cfg),
+            edition=cached_target_edition(cfg),
+            gap_report=build_procedural_gaps(schema),
+        )
         renderer = {"text": render.render_text, "json": render.render_json,
                     "html": render.render_html}.get(fmt)
         if renderer is None:
@@ -331,9 +337,13 @@ def test_index(config: str = CONFIG_OPT) -> None:
 
 
 @app.command()
-def report(config: str = CONFIG_OPT, output: Optional[str] = typer.Option(None, "--output", "-o")) -> None:
+def report(
+    config: str = CONFIG_OPT,
+    fmt: str = typer.Option("text", "--format", "-f", help="text | json | html"),
+    output: Optional[str] = typer.Option(None, "--output", "-o", help="Write report to a file."),
+) -> None:
     """Render the migration assessment report (alias of `assess`)."""
-    assess(config=config, fmt="text", output=output)
+    assess(config=config, fmt=fmt, output=output)
 
 
 # --- CDC (M5 spine) ----------------------------------------------------------
@@ -594,20 +604,34 @@ def mcp_serve(
         None, "--tokens-file", help="Path to a token:role file (else $A2H_MCP_TOKENS_FILE)."),
     stdio_role: str = typer.Option(
         "admin", "--stdio-role", help="Role granted to the local stdio caller."),
+    tool_profile: str = typer.Option(
+        "full", "--tool-profile", help="full | compact (single-tool gateway saves context tokens)."),
+    allow_non_loopback: bool = typer.Option(
+        False, "--allow-non-loopback",
+        help="Allow HTTP bind to a non-loopback address (or set $A2H_ALLOW_NON_LOOPBACK_HTTP=1)."),
 ) -> None:
     """Start the MCP server exposing a2h tools to AI agents over Bearer-auth HTTP (or stdio)."""
     from .mcp.server import serve
 
     if transport == "http":
-        console.print("[bold cyan]Any2HeliosDB MCP server[/bold cyan] (http) on "
-                      "http://{}:{}/mcp".format(host, port))
+        console.print("[bold cyan]Any2HeliosDB MCP server[/bold cyan] (http, profile={}) on "
+                      "http://{}:{}/mcp".format(tool_profile, host, port))
     elif transport == "stdio":
         # stdout is the JSON-RPC channel on stdio: the banner MUST go to stderr.
         Console(stderr=True).print(
-            "[bold cyan]Any2HeliosDB MCP server[/bold cyan] (stdio, role={})".format(stdio_role))
+            "[bold cyan]Any2HeliosDB MCP server[/bold cyan] (stdio, role={}, profile={})".format(
+                stdio_role, tool_profile))
     try:
-        serve(transport=transport, host=host, port=port, tokens=tokens,
-              tokens_file=tokens_file, stdio_role=stdio_role)
+        serve(
+            transport=transport,
+            host=host,
+            port=port,
+            tokens=tokens,
+            tokens_file=tokens_file,
+            stdio_role=stdio_role,
+            tool_profile=tool_profile,
+            allow_non_loopback=allow_non_loopback,
+        )
     except KeyboardInterrupt:  # pragma: no cover
         console.print("\nstopped")
 

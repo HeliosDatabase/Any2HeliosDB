@@ -6,14 +6,106 @@ for translating the source dialect before handing SQL/data to this driver.
 from __future__ import annotations
 
 import datetime as _dt
+import uuid as _uuid
 from contextlib import contextmanager
 from decimal import Decimal
 from typing import Any, Iterable, Iterator, List, Optional, Sequence, Tuple
 
+from ..constants import Edition
 from ..core.identifiers import quote_ident, quote_table  # noqa: F401  (re-export)
 from ..errors import TargetConnectionError
+from ..validate.data import _pg_array_literal
 from .base import CapabilityMatrix, TargetDriver, TargetDsn
 from .capability import probe_capabilities as _probe_caps
+
+# PostgreSQL wire OIDs verified safe for psycopg binary COPY (WITH FORMAT binary).
+_BINARY_SAFE_OIDS = frozenset({
+    16,    # bool
+    17,    # bytea
+    20,    # int8
+    21,    # int2
+    23,    # int4
+    25,    # text
+    700,   # float4
+    701,   # float8
+    1042,  # bpchar
+    1043,  # varchar
+    1082,  # date
+    1114,  # timestamp
+    1184,  # timestamptz
+    1700,  # numeric
+    2950,  # uuid
+})
+_BULK_DML_BATCH = 250
+
+
+def _coerce_binary_value(v: object, oid: int) -> object:
+    """Coerce a Python cell value to match its target column binary OID."""
+    if v is None:
+        return None
+    if oid == 16:
+        if isinstance(v, bool):
+            return v
+        if isinstance(v, int):
+            return bool(v)
+        if isinstance(v, str):
+            low = v.strip().lower()
+            if low in ("t", "true", "1", "y", "yes"):
+                return True
+            if low in ("f", "false", "0", "n", "no"):
+                return False
+        return v
+    if oid == 17:
+        if isinstance(v, memoryview):
+            return v.tobytes()
+        if isinstance(v, bytearray):
+            return bytes(v)
+        return v
+    if oid in (20, 21, 23):
+        if isinstance(v, bool):
+            return int(v)
+        if isinstance(v, Decimal) and v == v.to_integral_value():
+            return int(v)
+        if isinstance(v, float) and v.is_integer():
+            return int(v)
+        return v
+    if oid == 1700:
+        if isinstance(v, bool):
+            return Decimal(int(v))
+        if isinstance(v, float):
+            return Decimal(str(v))
+        if isinstance(v, str):
+            return Decimal(v)
+        return v
+    if oid in (25, 1042, 1043):
+        if isinstance(v, (list, tuple)):
+            return _pg_array_literal(v)
+        if isinstance(v, str):
+            return v
+        return str(v)
+    if oid == 2950 and isinstance(v, str):
+        try:
+            return _uuid.UUID(v)
+        except ValueError:
+            return v
+    if oid == 1082:
+        if isinstance(v, _dt.datetime):
+            return v.date()
+        if isinstance(v, str):
+            try:
+                return _dt.date.fromisoformat(v[:10])
+            except ValueError:
+                return v
+    if oid in (1114, 1184) and isinstance(v, str):
+        try:
+            return _dt.datetime.fromisoformat(v.replace("Z", "+00:00"))
+        except ValueError:
+            return v
+    return v
+
+
+def _coerce_binary_row(row: Tuple[object, ...], oids: List[int]) -> Tuple[object, ...]:
+    return tuple(_coerce_binary_value(val, oid) for val, oid in zip(row, oids))
 
 # Identifier quoting lives in core.identifiers so the DDL emitter, the loader,
 # and the validators all share one reserved-word set and can never disagree on a
@@ -42,8 +134,18 @@ def _coerce_param(v: object) -> object:
 class PsycopgDriver(TargetDriver):
     """HeliosDB target over the PostgreSQL wire protocol."""
 
-    def __init__(self, dsn: TargetDsn) -> None:
+    def __init__(
+        self,
+        dsn: TargetDsn,
+        copy_format: str = "auto",
+        bulk_load_gucs: bool = True,
+    ) -> None:
         super().__init__(dsn)
+        fmt = (copy_format or "auto").strip().lower()
+        if fmt not in ("auto", "binary", "text"):
+            raise ValueError("copy_format must be 'auto', 'binary', or 'text'")
+        self.copy_format = fmt
+        self.bulk_load_gucs = bool(bulk_load_gucs)
         self._conn: Any = None
         # True between begin() and commit()/rollback(): the CDC replicat's
         # per-source-transaction atomic apply brackets several apply-seam calls in
@@ -178,20 +280,107 @@ class PsycopgDriver(TargetDriver):
             with self.conn.transaction():
                 yield
 
+    @contextmanager
+    def _bulk_load_session(self) -> Iterator[None]:
+        """Set best-effort Nano bulk-load session GUCs outside chunk transactions."""
+        if (
+            not self.bulk_load_gucs
+            or self.capabilities.edition is not Edition.NANO
+            or self._in_txn
+            or not getattr(self.conn, "autocommit", False)
+        ):
+            yield
+            return
+        resets: List[str] = []
+        with self.conn.cursor() as cur:
+            for stmt, reset_stmt in (
+                ("SET bulk_load_mode = true", "SET bulk_load_mode = false"),
+                ("SET helios.fk_validation = 'off'", "SET helios.fk_validation = 'on'"),
+            ):
+                try:
+                    cur.execute(stmt)
+                    resets.append(reset_stmt)
+                except Exception:  # noqa: BLE001
+                    if "fk_validation" in stmt:
+                        try:
+                            cur.execute("SET fk_validation = deferred")
+                            resets.append("RESET fk_validation")
+                        except Exception:  # noqa: BLE001
+                            pass
+        try:
+            yield
+        finally:
+            if resets and getattr(self.conn, "autocommit", False):
+                for reset_stmt in reversed(resets):
+                    try:
+                        with self.conn.cursor() as cur:
+                            cur.execute(reset_stmt)
+                    except Exception:  # noqa: BLE001
+                        pass
+
+    def _probe_copy_oids(self, cur, qt: str, cols: str, ncols: int) -> Optional[List[int]]:
+        """Query target column wire OIDs for binary COPY; returns None if unavailable."""
+        try:
+            cur.execute("SELECT {} FROM {} LIMIT 0".format(cols, qt))
+        except Exception:  # noqa: BLE001
+            return None
+        desc = getattr(cur, "description", None) or []
+        if len(desc) != ncols:
+            return None
+        oids: List[int] = []
+        for d in desc:
+            oid = getattr(d, "type_code", None)
+            if not isinstance(oid, int) or oid <= 0:
+                return None
+            oids.append(oid)
+        return oids
+
+    def _resolve_copy_mode(
+        self, cur, qt: str, cols: str, ncols: int
+    ) -> Tuple[bool, Optional[List[int]]]:
+        """Choose (use_binary, oids) according to copy_format and probed capabilities."""
+        if self.copy_format == "text":
+            return False, None
+        if self.copy_format == "binary":
+            return True, self._probe_copy_oids(cur, qt, cols, ncols)
+        if self.capabilities.copy_binary:
+            oids = self._probe_copy_oids(cur, qt, cols, ncols)
+            if oids and all(oid in _BINARY_SAFE_OIDS for oid in oids):
+                return True, oids
+        return False, None
+
+    def _copy_into_cursor(
+        self,
+        cur,
+        qt: str,
+        cols: str,
+        ncols: int,
+        rows: Iterable[Sequence[object]],
+    ) -> int:
+        use_binary, oids = self._resolve_copy_mode(cur, qt, cols, ncols)
+        stmt = "COPY {} ({}) FROM STDIN{}".format(
+            qt, cols, " WITH (FORMAT binary)" if use_binary else ""
+        )
+        n = 0
+        with cur.copy(stmt) as cp:
+            if use_binary and oids and hasattr(cp, "set_types"):
+                cp.set_types(oids)
+            for r in rows:
+                row_t = _coerce_binary_row(tuple(r), oids) if (use_binary and oids) else tuple(r)
+                cp.write_row(row_t)
+                n += 1
+        return n
+
     # --- bulk load -------------------------------------------------------
     def copy_rows(
         self, target_table: str, columns: Sequence[str], rows: Iterable[Sequence[object]]
     ) -> int:
+        qt = quote_table(target_table)
         cols = ", ".join(quote_ident(c) for c in columns)
-        stmt = "COPY {} ({}) FROM STDIN".format(quote_table(target_table), cols)
-        n = 0
-        with self.conn.transaction():
-            with self.conn.cursor() as cur:
-                with cur.copy(stmt) as cp:
-                    for r in rows:
-                        cp.write_row(tuple(r))
-                        n += 1
-        return n
+        with self._bulk_load_session():
+            with self.conn.transaction():
+                with self.conn.cursor() as cur:
+                    return self._copy_into_cursor(cur, qt, cols, len(columns), rows)
 
     def load_range(
         self,
@@ -209,18 +398,16 @@ class PsycopgDriver(TargetDriver):
         cols = ", ".join(quote_ident(c) for c in columns)
         delete = "DELETE FROM {}{}".format(qt, " WHERE {}".format(where) if where else "")
         n = 0
-        with self.conn.transaction():
-            with self.conn.cursor() as cur:
-                cur.execute(delete)
-                if use_copy:
-                    with cur.copy("COPY {} ({}) FROM STDIN".format(qt, cols)) as cp:
-                        for r in rows:
-                            cp.write_row(tuple(r))
-                            n += 1
-                else:
-                    placeholders = "(" + ", ".join(["%s"] * len(columns)) + ")"
-                    stmt = "INSERT INTO {} ({}) VALUES {}".format(qt, cols, placeholders)
-                    n = self._exec_each(cur, stmt, [tuple(r) for r in rows])
+        with self._bulk_load_session():
+            with self.conn.transaction():
+                with self.conn.cursor() as cur:
+                    cur.execute(delete)
+                    if use_copy:
+                        n = self._copy_into_cursor(cur, qt, cols, len(columns), rows)
+                    else:
+                        placeholders = "(" + ", ".join(["%s"] * len(columns)) + ")"
+                        stmt = "INSERT INTO {} ({}) VALUES {}".format(qt, cols, placeholders)
+                        n = self._exec_each(cur, stmt, [tuple(r) for r in rows])
         return n
 
     def insert_rows(
@@ -238,9 +425,10 @@ class PsycopgDriver(TargetDriver):
         if on_conflict_do_nothing:
             stmt += " ON CONFLICT DO NOTHING"
         materialized = [tuple(r) for r in rows]
-        with self.conn.transaction():
-            with self.conn.cursor() as cur:
-                self._exec_each(cur, stmt, materialized)
+        with self._bulk_load_session():
+            with self.conn.transaction():
+                with self.conn.cursor() as cur:
+                    self._exec_each(cur, stmt, materialized)
         return len(materialized)
 
     # --- CDC apply (idempotent) -----------------------------------------
@@ -255,17 +443,9 @@ class PsycopgDriver(TargetDriver):
 
         Implemented as ``INSERT ... ON CONFLICT (key) DO UPDATE`` rendered as
         safely-escaped **literal SQL** (psycopg.sql) rather than bind parameters.
-        Two reasons for both choices:
-
-        * Literal SQL: HeliosDB-Lite ignores ON CONFLICT *and* a parameterized
-          WHERE when the values are bind params; with literals it behaves
-          correctly across editions.
-        * ON CONFLICT (vs DELETE+INSERT): updating a row in place is FK-safe.
-          Deleting a parent row to re-insert it trips an enforced foreign key on
-          targets that check immediately (HeliosDB-Lite).
-
-        CDC records carry the full after-image, so the conflict action overwrites
-        every non-key column; within a batch the last record per key wins.
+        When ``capabilities.batch_upsert`` is true (Nano 5.0+ and stock PG),
+        multiple rows are batched (up to 250 rows/statement); otherwise each row
+        runs individually for historical HeliosDB-Lite portability.
         """
         from psycopg import sql
 
@@ -289,12 +469,31 @@ class PsycopgDriver(TargetDriver):
             action = sql.SQL("DO UPDATE SET {}").format(sets)
         else:
             action = sql.SQL("DO NOTHING")
+        items = list(by_key.values())
         with self._apply_scope():
             with self.conn.cursor() as cur:
-                for row in by_key.values():
-                    vals = sql.SQL(", ").join(sql.Literal(v) for v in row)
-                    cur.execute(sql.SQL("INSERT INTO {} ({}) VALUES ({}) ON CONFLICT ({}) {}").format(
-                        table, col_list, vals, conflict, action))
+                if self.capabilities.batch_upsert and len(items) > 1:
+                    for off in range(0, len(items), _BULK_DML_BATCH):
+                        chunk = items[off : off + _BULK_DML_BATCH]
+                        tuples_sql = sql.SQL(", ").join(
+                            sql.SQL("({})").format(
+                                sql.SQL(", ").join(sql.Literal(v) for v in row)
+                            )
+                            for row in chunk
+                        )
+                        cur.execute(
+                            sql.SQL("INSERT INTO {} ({}) VALUES {} ON CONFLICT ({}) {}").format(
+                                table, col_list, tuples_sql, conflict, action
+                            )
+                        )
+                else:
+                    for row in items:
+                        vals = sql.SQL(", ").join(sql.Literal(v) for v in row)
+                        cur.execute(
+                            sql.SQL("INSERT INTO {} ({}) VALUES ({}) ON CONFLICT ({}) {}").format(
+                                table, col_list, vals, conflict, action
+                            )
+                        )
         return len(by_key)
 
     def update_columns(
@@ -356,13 +555,36 @@ class PsycopgDriver(TargetDriver):
         table = sql.SQL(quote_table(target_table))
         with self._apply_scope():
             with self.conn.cursor() as cur:
-                for k in materialized:
-                    conds = sql.SQL(" AND ").join(
-                        sql.SQL("{} = {}").format(sql.Identifier(kc), sql.Literal(v))
-                        for kc, v in zip(key_cols, k))
-                    cur.execute(sql.SQL("DELETE FROM {} WHERE {}").format(table, conds))
-                    if cur.rowcount and cur.rowcount > 0:
-                        deleted += cur.rowcount
+                if self.capabilities.batch_upsert and len(materialized) > 1:
+                    for off in range(0, len(materialized), _BULK_DML_BATCH):
+                        chunk = materialized[off : off + _BULK_DML_BATCH]
+                        if len(key_cols) == 1:
+                            in_vals = sql.SQL(", ").join(sql.Literal(k[0]) for k in chunk)
+                            stmt = sql.SQL("DELETE FROM {} WHERE {} IN ({})").format(
+                                table, sql.Identifier(key_cols[0]), in_vals
+                            )
+                        else:
+                            clauses = sql.SQL(" OR ").join(
+                                sql.SQL("({})").format(
+                                    sql.SQL(" AND ").join(
+                                        sql.SQL("{} = {}").format(sql.Identifier(kc), sql.Literal(v))
+                                        for kc, v in zip(key_cols, k)
+                                    )
+                                )
+                                for k in chunk
+                            )
+                            stmt = sql.SQL("DELETE FROM {} WHERE {}").format(table, clauses)
+                        cur.execute(stmt)
+                        if cur.rowcount and cur.rowcount > 0:
+                            deleted += cur.rowcount
+                else:
+                    for k in materialized:
+                        conds = sql.SQL(" AND ").join(
+                            sql.SQL("{} = {}").format(sql.Identifier(kc), sql.Literal(v))
+                            for kc, v in zip(key_cols, k))
+                        cur.execute(sql.SQL("DELETE FROM {} WHERE {}").format(table, conds))
+                        if cur.rowcount and cur.rowcount > 0:
+                            deleted += cur.rowcount
         return deleted
 
     def truncate(self, target_table: str) -> None:

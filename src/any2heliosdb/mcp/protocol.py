@@ -25,7 +25,8 @@ from ..errors import Any2HeliosError
 from .auth import ForbiddenError, Principal
 from .tools import ToolRegistry
 
-PROTOCOL_VERSION = "2024-11-05"
+SUPPORTED_PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
+PROTOCOL_VERSION = "2025-06-18"
 SERVER_NAME = "any2heliosdb-mcp"
 
 # JSON-RPC 2.0 error codes (negative reserved range + MCP conventions).
@@ -83,8 +84,10 @@ class Dispatcher:
         is_notification = "id" not in message
 
         if method == "initialize":
+            req_ver = params.get("protocolVersion") if isinstance(params, dict) else None
+            negotiated = req_ver if req_ver in SUPPORTED_PROTOCOL_VERSIONS else PROTOCOL_VERSION
             resp = _result(rpc_id, {
-                "protocolVersion": PROTOCOL_VERSION,
+                "protocolVersion": negotiated,
                 "capabilities": {"tools": {"listChanged": False}},
                 "serverInfo": {"name": SERVER_NAME, "version": _server_version()},
             })

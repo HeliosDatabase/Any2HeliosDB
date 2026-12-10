@@ -19,9 +19,12 @@ pip install 'any2heliosdb[mcp]'
 # 2. configure tokens out-of-band (token:role pairs)
 export A2H_MCP_TOKENS='ci-token:operator,agent-token:admin,readonly-token:viewer'
 
-# 3. serve over HTTP for remote agents
-a2h mcp serve --transport http --host 0.0.0.0 --port 8080
-#   -> http://<host>:8080/mcp
+# 3. serve over loopback HTTP (recommended for local/tunneled agents)
+a2h mcp serve --transport http --host 127.0.0.1 --port 8080
+#   -> http://127.0.0.1:8080/mcp
+
+# Optional: compact single-tool profile (`a2h` + `a2h_list_actions`) saves tokens
+a2h mcp serve --transport http --tool-profile compact
 ```
 
 Local (single-process) use over stdio, for an agent that launches the server as
@@ -30,6 +33,11 @@ a subprocess:
 ```bash
 a2h mcp serve --transport stdio --stdio-role operator
 ```
+
+> **Loopback-by-default bind guard.** Plaintext HTTP binds to non-loopback
+> addresses (such as `--host 0.0.0.0`) are refused by default. Terminate TLS in a
+> reverse proxy in front of `127.0.0.1`, or explicitly opt in with
+> `--allow-non-loopback` / `A2H_ALLOW_NON_LOOPBACK_HTTP=1`.
 
 ## Transport / SDK
 
@@ -147,12 +155,27 @@ Role → permitted-tool matrix:
 | **operator** | *(all viewer)* + migrate, load, resume |
 | **admin** | *(all operator)* + extract, replicat, wizard |
 
+## Protocol, tool annotations & compact profile
+
+* **Protocol negotiation (`initialize`)** — supports `2025-06-18`,
+  `2025-03-26`, and `2024-11-05` (echoes a supported client revision or defaults
+  to `2025-06-18`).
+* **Tool annotations & strict schemas** — every tool advertises a `title`,
+  standard MCP `annotations` (`readOnlyHint`, `destructiveHint`,
+  `idempotentHint`, `openWorldHint`), and `"additionalProperties": false`
+  on `inputSchema`.
+* **Constant-time Bearer comparison** — incoming tokens are compared across all
+  configured tokens with `hmac.compare_digest`.
+* **Compact tool profile (`--tool-profile compact`)** — `tools/list` exposes
+  just `a2h(action, args)` and `a2h_list_actions` (saving agent context tokens)
+  while preserving identical per-action RBAC (`ForbiddenError` / `-32001`).
+
 ## Specifying the config
 
 Every tool takes **either** a `config` path on the server **or** an inline
-config (the same `[source]` / `[target]` / `[options]` blocks, plus optional
-`data_type` / `modify_type`). Inline config is fed through the exact same
-`load_config` the CLI uses, so parsing and validation never drift.
+config (the same `[source]` / `[target]` / `[options]` / `[cdc]` blocks, plus
+optional `data_type` / `modify_type` / `capability`). Inline config is fed through
+the exact same `load_config` the CLI uses, so parsing and validation never drift.
 
 ```jsonc
 // tools/call arguments — by path

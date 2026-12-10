@@ -231,3 +231,30 @@ def test_multi_statement_txn_probe_false_and_safe_when_txn_ops_unsupported():
     # A conn with no commit/rollback (an old fake / restricted target) must not
     # crash the probe — it returns False (fall back to per-record apply).
     assert _probe_multi_statement_txn(_FakeConn()) is False
+
+
+def test_parse_nano_version_anchored_ignores_pg_prefix():
+    from any2heliosdb.target.base import parse_nano_version, supports_concurrent_writes
+
+    assert parse_nano_version("16.0.1 (HeliosDB Nano 5.0.1)") == (5, 0, 1)
+    assert parse_nano_version("18.4.0 (HeliosDB-Nano 3.60.4)") == (3, 60, 4)
+    assert parse_nano_version("16.0.1 (HeliosDB Nano)") is None
+    assert supports_concurrent_writes(Edition.NANO, "18.4.0 (HeliosDB Nano 3.60.4)") is False
+    assert supports_concurrent_writes(Edition.NANO, "16.0.1 (HeliosDB Nano 5.0.1)") is True
+
+
+def test_nano_v5_probes_batch_upsert_add_pk_uuidv7_json_table_and_branches():
+    conn = _FakeConn()
+    cm = probe_capabilities(conn, "16.0 (HeliosDB Nano 5.0.1)")
+    assert cm.edition is Edition.NANO
+    assert cm.concurrent_writes is True
+    assert cm.batch_upsert is True
+    assert cm.alter_add_pk is True
+    assert cm.uuidv7 is True
+    assert cm.json_table is True
+    assert cm.database_branches is True
+    assert cm.accepts["batch_upsert"] is True
+    assert cm.accepts["database_branches"] is True
+    # Explicit column lists on probe INSERTs + throwaway branch cleanup
+    assert any("INSERT INTO _a2h_probe_oc (id) VALUES (1)" in s for s in conn.executed)
+    assert any("DROP DATABASE BRANCH IF EXISTS _a2h_probe_br" in s for s in conn.executed)

@@ -230,7 +230,12 @@ def migrate(
             return mysql_ddl.render_drop_foreign_keys(t, preserve_case)
     else:
         def render_table(t):
-            return render_create_table(t, registry, preserve_case)
+            return render_create_table(
+                t,
+                registry,
+                preserve_case,
+                prefer_uuidv7=bool(caps.uuidv7 and not caps.gen_random_uuid),
+            )
 
         def render_seq(seq):
             return render_sequence(seq, preserve_case)
@@ -326,7 +331,8 @@ def migrate(
                                  use_copy=use_copy, preserve_case=preserve_case,
                                  fresh=drop_existing,
                                  concurrent_writes=caps.concurrent_writes,
-                                 batch_size=batch_size, chunks_per_worker=chunks_per_worker)
+                                 batch_size=batch_size, chunks_per_worker=chunks_per_worker,
+                                 capabilities=caps)
         ls = loader.run()
         by_fqn = {t.fqn: t.name for t in src.tables}
         for fqn, n in ls.rows.items():

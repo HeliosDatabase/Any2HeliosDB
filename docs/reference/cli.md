@@ -1,9 +1,10 @@
 # CLI reference (`a2h`)
 
 `a2h` (alias `any2heliosdb`) is the single entry point — a modern, Python
-successor to Ora2Pg for migrating **Oracle / MySQL / SQL Server** into **HeliosDB**
-(Nano / Lite / Full). It is built with Typer + Rich; run `a2h --help` or
-`a2h <command> --help` for the live signature of any command.
+successor to Ora2Pg for migrating **Oracle / MySQL / PostgreSQL / SQL Server**
+into **HeliosDB-Nano (`v5.0.1`)** or **stock PostgreSQL (14–18)**. It is built
+with Typer + Rich; run `a2h --help` or `a2h <command> --help` for the live
+signature of any command.
 
 ```bash
 a2h [--version|-V] <command> [options]
@@ -40,7 +41,7 @@ copy-pasteable end-to-end walkthroughs see the
 | `test-count` | TEST_COUNT: row counts on both sides. |
 | `test-data` | TEST_DATA: ordered, sampled row comparison + checksums. |
 | `test-index` | TEST_INDEX: target-side FK-index sanity (catches a stale/unbackfilled FK index). |
-| `report` | Render the assessment report (text alias of `assess`). |
+| `report` | Render the assessment report (alias of `assess`, with `-f text\|json\|html`). |
 | `extract` | Capture source changes into a named CDC trail. |
 | `replicat` | Apply a named trail to the target (idempotent). |
 | `extracts` | List registered CDC extracts and their capture/apply positions. |
@@ -132,17 +133,18 @@ reaches the destination.
 | `oracle` | `oracledb` (`.[oracle]`) | python-oracledb thin mode; reads `ALL_*`. |
 | `mysql` | `PyMySQL` (`.[mysql]`) | reads `information_schema`; `+mysql-replication` for binlog CDC (`.[mysql-cdc]`). |
 | `mssql` | `pyodbc` + an ODBC driver (`.[mssql]`) | SQL Server; reads `sys.*`. |
-| `postgresql` | `psycopg` (core) | a PG-wire **source** — read a HeliosDB/PostgreSQL server *out* (migrate-back). Not offered by the `wizard`; hand-write the config. |
+| `postgresql` | `psycopg` (core) | a PG-wire **source** — read a PostgreSQL / HeliosDB-Nano server *out* (migrate-back). Offered directly in `a2h wizard`. |
 | `heliosdb` | — | reserved enum for HeliosDB-as-source; use `postgresql` in practice. |
 
-| `driver` | Wire protocol | Editions | Status |
+| `driver` | Wire protocol | Targets | Status |
 |---|---|---|---|
-| `psycopg` | PostgreSQL | Nano / Lite / Full | **validated, default** — the tool translates the source dialect; COPY fast path when the probe allows it, else INSERT. |
-| `mysql` | MySQL (PyMySQL) | — (a MySQL 8 server) | **validated** heterogeneous / migrate-back sink — `INSERT … ON DUPLICATE KEY UPDATE`, no COPY. |
-| `native` | Oracle TNS (`oracledb`) | Lite / Full | **experimental** — HeliosDB does the dialect translation; live parity test blocked on a TNS handshake fix. Oracle source only; selecting it with a non-Oracle source raises a config error. |
+| `psycopg` | PostgreSQL | HeliosDB-Nano (`v5.0.1`) / Stock PostgreSQL (14–18) | **validated, default** — the tool translates the source dialect; text & binary `COPY` fast path when supported, else `INSERT`. |
+| `nano_embedded` | In-process FFI (`heliosdb-nano-embedded >= 5.0.1`) | Local `.nano` directory | **validated** embedded writer — batched `execute_many` + `flush`, zero TCP hop. |
+| `mysql` | MySQL (`PyMySQL`) | MySQL 8 server | **validated** heterogeneous / migrate-back sink — `INSERT … ON DUPLICATE KEY UPDATE`, no `COPY`. |
+| `native` | Oracle TNS (`oracledb`) | Experimental Oracle-wire listener | **experimental** — Oracle source only; selecting it with a non-Oracle source raises a config error. |
 
-See the [README compatibility matrix](../../README.md#compatibility-matrix) for the
-per-edition validation status and minimum HeliosDB builds.
+See the [README compatibility matrix](../../README.md#source-dialect--runnable-target-matrix) for the
+validation status and minimum versions.
 
 ---
 
@@ -178,9 +180,7 @@ $ a2h doctor
 └───────────────┴───────────┴─────────────────────────────────────────┘
 ```
 
-Probed modules: `psycopg`, `oracledb`, `pymysql`, `pyodbc`, `typer`, `rich`.
-(MySQL **binlog** CDC additionally needs `mysql-replication`, not probed here;
-install it with `pip install -e ".[mysql-cdc]"`.)
+Probed modules: `psycopg`, `oracledb`, `pymysql`, `mysql-replication` (`pymysqlreplication`), `pyodbc`, `heliosdb_nano`, `typer`, `rich`.
 
 **Exit codes.** Always `0` — `doctor` reports, it does not fail.
 
@@ -197,15 +197,15 @@ test**, and write `config.toml`. The modern replacement for hand-editing
 **Arguments / options.** None (it is fully interactive). It always writes to
 `config.toml` in the working directory.
 
-**What it does.** Prompts for the source (dialect `oracle`/`mysql`/`mssql`, host,
-port — defaulted per dialect: 1521/3306/1433 — user, `password_env` or a literal
-password, then `service_name` for Oracle or `database` for MySQL/MSSQL, then the
-schema to migrate) and the target (driver `psycopg`/`native`, host, port 5432,
-dbname, user, `password_env`). Then it runs `smoke_test`: connect both ends, read
-the source version + default schema, read the target banner, **probe
-capabilities**, detect the **edition**, and round-trip a tiny `('', NULL)` COPY
-(or INSERT) to prove the target keeps empty string distinct from `NULL`
-(`null_empty_fidelity`).
+**What it does.** Prompts for the source (dialect `oracle`/`mysql`/`postgresql`/`mssql`,
+host, port — defaulted per dialect: 1521/3306/5432/1433 — user, `password_env` or
+a literal password, then `service_name` for Oracle or `database` for
+MySQL/PostgreSQL/MSSQL, then the schema to migrate), the target (driver
+`psycopg`/`nano_embedded`/`mysql`/`native`), and `output_dir`. Then it runs
+`smoke_test`: connect both ends, read the source version + default schema, read
+the target banner, **probe capabilities**, detect the **target edition**, and
+round-trip a tiny `('', NULL)` COPY (or INSERT) to prove the target keeps empty
+string distinct from `NULL` (`null_empty_fidelity`).
 
 **Prints.** The smoke-test report (one line per probe; `OK` flag on
 `copy_from_stdin` and `null_empty_fidelity` when true), then
@@ -215,14 +215,16 @@ capabilities**, detect the **edition**, and round-trip a tiny `('', NULL)` COPY
 $ a2h wizard
 Any2HeliosDB setup wizard
 Source database
-  dialect [oracle/mysql/mssql] (oracle): oracle
+  dialect [oracle/mysql/postgresql/mssql] (oracle): oracle
   ...
 Running smoke test...
   source_version         21.0.0.0.0
   source_schema          HR
-  target_banner          PostgreSQL 17.0 (HeliosDB-Lite 2.0) on ...
-  target_edition         lite
+  target_banner          16.0 (HeliosDB Nano 5.0.1)
+  target_edition         nano
   copy_from_stdin        True OK
+  copy_binary            True
+  batch_upsert           True
   enforces_check         True
   enforces_fk            True
   null_empty_fidelity    True OK
@@ -230,14 +232,10 @@ Running smoke test...
 wrote config.toml. Next: a2h assess then a2h migrate.
 ```
 
-A subset of the probe (`copy*`, `enforces*`, `target_edition`) is cached into the
-config's `[capability]` block (informational only — the real probe re-runs at
-every `migrate`). If the smoke test fails (e.g. the target is down) the wizard
-asks whether to save the config anyway so you can fix connectivity and re-run.
-
-> The wizard's dialect menu offers `oracle` / `mysql` / `mssql` only. For a
-> **migrate-back** (PostgreSQL/HeliosDB source) hand-write `config.toml` with
-> `dialect = "postgresql"` (see the [examples](../guides/examples.md#scenario-3)).
+A subset of the probe (`copy*`, `batch_*`, `enforces*`, `target_edition`) is cached into the
+config's `[capability]` block (`assess` uses `target_edition` offline when set).
+If the smoke test fails (e.g. the target is down) the wizard asks whether to save
+the config anyway so you can fix connectivity and re-run.
 
 **Exit codes.** `0` on success or when you choose to save after a failed smoke
 test; otherwise it returns without writing.
@@ -294,9 +292,9 @@ Estimated migration cost: 0.0 person-days
 ============================================================
 ```
 
-> The cost estimate is a deliberately simple placeholder (weights per routine +
-> trigger); the assess path does not probe the target, so `Target edition` shows
-> `unknown` here.
+> Routine effort uses weighted construct complexity from `plsql.cost` (`score_routine` /
+> `to_person_days`) and `Target edition` reads cached `[capability].target_edition` (or
+> `nano` when `driver = "nano_embedded"`) without opening a live target connection.
 
 **Prerequisites.** A reachable source and a config. **Exit codes.** `0` on
 success; `1` on an unknown `--format` or a source connection/introspection error.
@@ -330,12 +328,11 @@ Identifiers follow `[options].preserve_case` (lowercased unless `true`).
 ### `a2h report`
 
 ```bash
-a2h report [-c config.toml] [-o OUTPUT]
+a2h report [-c config.toml] [-f text|json|html] [-o OUTPUT]
 ```
 
-**Purpose.** Convenience alias of `assess` pinned to `--format text`. Same
-options as `assess` minus `--format`. Useful for a quick terminal summary or to
-dump the text report to a file (`-o`).
+**Purpose.** Convenience alias of `assess` with identical `-f/--format` (`text` |
+`json` | `html`) and `-o/--output` options.
 
 ---
 
@@ -355,11 +352,11 @@ keys are added after the data**, views last); then loads data. With `[options]`
 present (always, via a config) it uses the **resumable, parallel,
 manifest-tracked** loader: each table is split into integer-PK-range chunks,
 chunks load concurrently (`parallelism`), and each chunk is **idempotent**
-(range-DELETE + load in one transaction). The load mode is `copy` when
-`prefer_copy` is on **and** the probe reports `copy_from_stdin`, else `insert`
-(e.g. on Nano, or for the `mysql`/`native` targets which have no COPY). On Lite,
-chunks that fail under concurrent-transaction contention are mopped up by an
-automatic **serial-retry** pass.
+(range-DELETE + load in one transaction). The load mode is `copy` when `prefer_copy` is on **and** the probe reports
+`copy_from_stdin` (automatically using OID-verified `FORMAT binary` when
+`copy_format = "auto"` and `copy_binary = true`), else `insert` (for targets
+without `COPY`, or for `mysql`/`native`/`nano_embedded`). On pre-3.60.7 single-writer
+targets, chunks serialize automatically.
 
 | Option | Default | Purpose |
 |---|---|---|
@@ -622,12 +619,12 @@ apply advance on independent, durable cursors. v1 capture is Oracle
 [docs/cdc.md](../cdc.md) for the full model and
 [examples scenario 5](../guides/examples.md#scenario-5) for runnable cycles.
 
-> **Edition support.** Apply (`replicat`) is **validated on HeliosDB-Full and
-> HeliosDB-Lite**, and on **HeliosDB-Nano ≥ 3.58.5** — against an older Nano it is
-> **refused** at runtime with a clear error (not a cryptic mid-apply failure). The
-> resumable [`migrate` + `resume`](#a2h-resume) path is also available for
-> idempotent refreshes against any target. See
-> [HeliosDB compatibility](../heliosdb-compatibility.md).
+> **Target support.** Apply (`replicat`) is **validated on Stock PostgreSQL (14–18)**
+> and **HeliosDB-Nano (`>= 3.58.5`, recommended `v5.0.1`)** — against an older
+> Nano it is **refused** at runtime with a clear error (not a cryptic mid-apply
+> failure). The resumable [`migrate` + `resume`](#a2h-resume) path is also
+> available for idempotent refreshes against any target. See
+> [Target compatibility](../heliosdb-compatibility.md).
 
 ### `a2h extract NAME`
 
@@ -730,7 +727,7 @@ apply-side schema and, for reconciliation, the live key set) and target.
 
 **Exit codes.** `0` on success. `1` on error — including the explicit refusal the
 tool raises when the live probe detects a Nano target below the CDC-apply minimum
-(3.58.5), so you get a clear message instead of a cryptic mid-apply failure.
+(3.58.5). Recommended HeliosDB-Nano release is `v5.0.1`.
 
 ### `a2h extracts`
 
@@ -772,7 +769,8 @@ catalog, and RBAC matrix: [docs/mcp.md](../mcp.md).
 
 ```bash
 a2h mcp serve [--transport http|stdio] [--host H] [--port P] \
-              [--tokens TOK] [--tokens-file FILE] [--stdio-role ROLE]
+              [--tokens TOK] [--tokens-file FILE] [--stdio-role ROLE] \
+              [--tool-profile full|compact] [--allow-non-loopback]
 ```
 
 **Purpose.** Start the MCP server. `http` (default) serves JSON-RPC 2.0 at
@@ -783,11 +781,13 @@ launch for an agent that spawns the server as a subprocess.
 | Option | Default | Purpose |
 |---|---|---|
 | `--transport` | `http` | `http` (remote, Bearer-auth) or `stdio` (local, newline-delimited JSON-RPC on stdin/stdout). |
-| `--host` | `127.0.0.1` | Bind address (HTTP transport). Use `0.0.0.0` to accept remote agents. |
+| `--host` | `127.0.0.1` | Bind address (HTTP transport). Non-loopback binds require `--allow-non-loopback` or `$A2H_ALLOW_NON_LOOPBACK_HTTP=1`. |
 | `--port` | `8080` | Bind port (HTTP transport). |
 | `--tokens` | — | `token:role[,token:role…]` inline (else `$A2H_MCP_TOKENS`). Roles: `viewer` \| `operator` \| `admin`. |
 | `--tokens-file` | — | Path to a `token:role`-per-line file (else `$A2H_MCP_TOKENS_FILE`). The file wins over the env var on a clash. |
 | `--stdio-role` | `admin` | Role granted to the local stdio caller (stdio has no Bearer check). |
+| `--tool-profile` | `full` | `full` (18 individual tools) or `compact` (`a2h(action, args)` + `a2h_list_actions`). |
+| `--allow-non-loopback` | `false` | Permit plaintext HTTP bind on non-loopback hosts (prefer TLS reverse proxy). |
 
 **Notes.** The HTTP transport **refuses to start with zero tokens** (it would be
 an open relay); generate one with `a2h mcp auth`. The server is a built-in,

@@ -67,6 +67,15 @@ def _positive_timeout(value: object, key: str) -> int:
     return t
 
 
+def _copy_format(value: object) -> str:
+    fmt = str(value or "auto").strip().lower()
+    if fmt not in ("auto", "binary", "text"):
+        raise ConfigError(
+            "[options] copy_format must be 'auto', 'binary', or 'text' (got {!r})".format(value)
+        )
+    return fmt
+
+
 def load_config(path: str) -> ProjectConfig:
     try:
         with open(path, "rb") as f:
@@ -109,6 +118,8 @@ def load_config(path: str) -> ProjectConfig:
         manifest_backend=str(opt.get("manifest_backend", "sqlite")).lower(),
         native_call_timeout_ms=int(opt.get("native_call_timeout_ms", 300_000)),
         test_data_max_errors=int(opt.get("test_data_max_errors", 10)),
+        copy_format=_copy_format(opt.get("copy_format", "auto")),
+        bulk_load_gucs=bool(opt.get("bulk_load_gucs", True)),
     )
     cdc_d = d.get("cdc", {})
     cdc = CdcConfig(
@@ -173,7 +184,15 @@ def build_target_driver(cfg: ProjectConfig) -> TargetDriver:
     if cfg.target.driver is TargetDriverKind.PSYCOPG:
         from ..target.psycopg_driver import PsycopgDriver
 
-        return PsycopgDriver(cfg.target.to_dsn())
+        return PsycopgDriver(
+            cfg.target.to_dsn(),
+            copy_format=getattr(cfg.options, "copy_format", "auto"),
+            bulk_load_gucs=getattr(cfg.options, "bulk_load_gucs", True),
+        )
+    if cfg.target.driver is TargetDriverKind.NANO_EMBEDDED:
+        from ..target.nano_embedded import NanoEmbeddedDriver
+
+        return NanoEmbeddedDriver(cfg.target.to_dsn())
     if cfg.target.driver is TargetDriverKind.MYSQL:
         # Heterogeneous / migrate-back: a MySQL server over the MySQL wire.
         from ..target.mysql_driver import MySQLTargetDriver

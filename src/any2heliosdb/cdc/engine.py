@@ -7,11 +7,11 @@ source-agnostic, so log-based sources (v2) and HeliosDB-as-source drop in here.
 from __future__ import annotations
 
 import os
-import re
 from typing import Dict, Iterator, List, Optional, Tuple
 
 from ..core.change_record import INSERT, ChangeRecord, source_pos_key
 from ..errors import Any2HeliosError
+from ..target.base import parse_nano_version
 from .deadletter import DeadLetter
 from .posfile import read_pos, write_pos_atomic
 from .registry import CdcRegistry, Extract, _reject_comma_table_names
@@ -30,9 +30,8 @@ _NANO_MIN_CDC_VERSION = (3, 58, 5)
 
 
 def _version_tuple(version: str):
-    """First X.Y.Z in a HeliosDB version banner as an int tuple, else None."""
-    m = re.search(r"(\d+)\.(\d+)\.(\d+)", version or "")
-    return tuple(int(g) for g in m.groups()) if m else None
+    """Nano's X.Y.Z version tuple from a banner or version string, else None."""
+    return parse_nano_version(version or "")
 
 
 def _registry_path(cfg) -> str:

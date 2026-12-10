@@ -103,6 +103,15 @@ class Options:
     # sample. Honored identically by the CLI `test-data` command and the MCP
     # `test_data` tool.
     test_data_max_errors: int = 10
+    # Bulk COPY wire encoding on PG-wire targets:
+    # "auto" uses FORMAT binary when the capability probe succeeds and every
+    # column OID is in the verified binary-safe set; "binary" forces FORMAT binary;
+    # "text" forces text COPY FROM STDIN.
+    copy_format: str = "auto"
+    # HeliosDB-Nano session optimizations during bulk load (best-effort
+    # SET bulk_load_mode = true and SET helios.fk_validation = 'off' outside
+    # chunk transactions, reset in finally).
+    bulk_load_gucs: bool = True
 
 
 @dataclass

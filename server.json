@@ -1,0 +1,36 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-07-09/server.schema.json",
+  "name": "io.github.HeliosDatabase/any2heliosdb",
+  "description": "Zero-JVM database migration and CDC MCP server (Oracle, MySQL, PostgreSQL, SQL Server -> HeliosDB-Nano or stock PostgreSQL).",
+  "repository": {
+    "url": "https://github.com/HeliosDatabase/Any2HeliosDB",
+    "source": "github"
+  },
+  "version": "1.5.0",
+  "packages": [
+    {
+      "registryType": "pypi",
+      "identifier": "any2heliosdb",
+      "version": "1.5.0",
+      "runtimeHint": "uvx",
+      "transport": {
+        "type": "stdio"
+      },
+      "packageArguments": [
+        {
+          "type": "positional",
+          "value": "mcp"
+        },
+        {
+          "type": "positional",
+          "value": "serve"
+        },
+        {
+          "type": "named",
+          "name": "--transport",
+          "value": "stdio"
+        }
+      ]
+    }
+  ]
+}

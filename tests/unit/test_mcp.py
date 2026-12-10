@@ -741,3 +741,119 @@ def test_test_structure_uses_effective_preserve_case_for_native_target(monkeypat
              "target": {"driver": "native", "host": "t", "dbname": "db"}}}},
         _principal(Role.VIEWER))
     assert captured["preserve_case"] is True  # native -> effective True, not raw False
+
+
+# --- CodeKB-MCP 0.3.0 parity: protocol, annotations, compact, security ------
+def test_initialize_negotiates_supported_protocol_versions():
+    disp = Dispatcher(build_catalog())
+    r_default = disp.handle(
+        {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
+        _principal(Role.VIEWER),
+    )
+    assert r_default["result"]["protocolVersion"] == "2025-06-18"
+
+    for req_ver in ("2024-11-05", "2025-03-26", "2025-06-18"):
+        r = disp.handle(
+            {"jsonrpc": "2.0", "id": 2, "method": "initialize", "params": {"protocolVersion": req_ver}},
+            _principal(Role.VIEWER),
+        )
+        assert r["result"]["protocolVersion"] == req_ver
+
+    r_unknown = disp.handle(
+        {"jsonrpc": "2.0", "id": 3, "method": "initialize", "params": {"protocolVersion": "1999-01-01"}},
+        _principal(Role.VIEWER),
+    )
+    assert r_unknown["result"]["protocolVersion"] == "2025-06-18"
+
+
+def test_tools_list_has_annotations_and_strict_additional_properties():
+    disp = Dispatcher(build_catalog())
+    resp = disp.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}, _principal(Role.ADMIN))
+    by_name = {t["name"]: t for t in resp["result"]["tools"]}
+    for name, meta in by_name.items():
+        assert meta["title"], name
+        assert meta["inputSchema"]["additionalProperties"] is False, name
+        ann = meta["annotations"]
+        assert set(ann.keys()) == {"title", "readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint"}
+
+    assert by_name["assess"]["annotations"]["readOnlyHint"] is True
+    assert by_name["assess"]["annotations"]["destructiveHint"] is False
+    assert "capability" in by_name["assess"]["inputSchema"]["properties"]
+
+    assert by_name["migrate"]["annotations"]["destructiveHint"] is True
+    assert by_name["migrate"]["annotations"]["readOnlyHint"] is False
+    assert by_name["resume"]["annotations"]["destructiveHint"] is False
+    assert by_name["resume"]["annotations"]["idempotentHint"] is True
+    assert by_name["replicat"]["annotations"]["destructiveHint"] is False
+    assert by_name["replicat"]["annotations"]["idempotentHint"] is True
+
+
+def test_compact_profile_gateway_enforces_rbac_and_lists_actions():
+    disp = Dispatcher(build_catalog(profile="compact"))
+    v_tools = disp.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}, _principal(Role.VIEWER))
+    names = [t["name"] for t in v_tools["result"]["tools"]]
+    assert names == ["a2h", "a2h_list_actions"]
+    viewer_enum = v_tools["result"]["tools"][0]["inputSchema"]["properties"]["action"]["enum"]
+    assert "doctor" in viewer_enum and "migrate" not in viewer_enum
+
+    listed = disp.handle(
+        {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "a2h_list_actions", "arguments": {}}},
+        _principal(Role.VIEWER),
+    )["result"]["structuredContent"]
+    assert listed["ok"] is True
+    assert {a["action"] for a in listed["actions"]} == set(viewer_enum)
+
+    doc_res = disp.handle(
+        {"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+         "params": {"name": "a2h", "arguments": {"action": "doctor", "args": {}}}},
+        _principal(Role.VIEWER),
+    )
+    assert doc_res["result"]["structuredContent"]["ok"] is True
+
+    denied = disp.handle(
+        {"jsonrpc": "2.0", "id": 4, "method": "tools/call",
+         "params": {"name": "a2h", "arguments": {"action": "migrate", "args": {"config": "c.toml"}}}},
+        _principal(Role.VIEWER),
+    )
+    assert denied["error"]["code"] == FORBIDDEN
+    assert denied["error"]["data"]["status"] == 403
+
+    missing = disp.handle(
+        {"jsonrpc": "2.0", "id": 5, "method": "tools/call",
+         "params": {"name": "a2h", "arguments": {"action": "nonexistent", "args": {}}}},
+        _principal(Role.ADMIN),
+    )
+    assert missing["error"]["code"] == -32601
+
+
+def test_http_bind_guard_rejects_non_loopback_unless_allowed(monkeypatch):
+    from any2heliosdb.errors import ConfigError
+    from any2heliosdb.mcp import server
+
+    assert server.is_loopback_host("127.0.0.1") is True
+    assert server.is_loopback_host("localhost") is True
+    assert server.is_loopback_host("::1") is True
+    assert server.is_loopback_host("0.0.0.0") is False
+    assert server.is_loopback_host("192.168.1.50") is False
+
+    called = {}
+    monkeypatch.setattr(server, "serve_http", lambda *a, **k: called.setdefault("http", True))
+    monkeypatch.delenv("A2H_ALLOW_NON_LOOPBACK_HTTP", raising=False)
+
+    with pytest.raises(ConfigError, match="non-loopback"):
+        server.serve(transport="http", host="0.0.0.0", port=8080, tokens="t:viewer")
+
+    info = server.serve(transport="http", host="0.0.0.0", port=8080, tokens="t:viewer", allow_non_loopback=True)
+    assert called.get("http") is True and info["tool_profile"] == "full"
+
+    called.clear()
+    monkeypatch.setenv("A2H_ALLOW_NON_LOOPBACK_HTTP", "1")
+    info2 = server.serve(transport="http", host="0.0.0.0", port=8080, tokens="t:viewer", tool_profile="compact")
+    assert called.get("http") is True and info2["tool_profile"] == "compact"
+
+
+def test_authenticate_constant_time_checks_all_entries():
+    auth = TokenAuthenticator({"tokA": Role.VIEWER, "tokB": Role.ADMIN})
+    assert auth.authenticate("tokB").role is Role.ADMIN
+    with pytest.raises(AuthError):
+        auth.authenticate("tokC")

@@ -1,0 +1,11 @@
+{
+  "name": "any2heliosdb",
+  "description": "Zero-JVM, Apache-2.0 database migration toolkit and MCP server (Oracle, MySQL, PostgreSQL, SQL Server -> HeliosDB-Nano v5.0.1 or stock PostgreSQL 14-18) with resumable parallel COPY, SHA-256 parity validation, and durable CDC trails.",
+  "version": "1.5.0",
+  "author": {
+    "name": "HeliosDatabase"
+  },
+  "homepage": "https://github.com/HeliosDatabase/Any2HeliosDB",
+  "repository": "https://github.com/HeliosDatabase/Any2HeliosDB",
+  "license": "Apache-2.0"
+}

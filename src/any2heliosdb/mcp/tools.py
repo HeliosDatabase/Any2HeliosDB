@@ -36,22 +36,36 @@ class Tool:
     # JSON-Schema (object) describing the arguments, surfaced via tools/list.
     properties: Dict[str, Any] = field(default_factory=dict)
     required: List[str] = field(default_factory=list)
+    title: str = ""
+    read_only: bool = False
+    destructive: bool = False
+    idempotent: bool = False
+    open_world: bool = False
 
     def input_schema(self) -> Dict[str, Any]:
         return {
             "type": "object",
             "properties": self.properties,
             "required": list(self.required),
-            "additionalProperties": True,
+            "additionalProperties": False,
         }
 
     def to_meta(self) -> Dict[str, Any]:
-        """The ``tools/list`` entry (MCP wire shape) augmented with the role."""
+        """The ``tools/list`` entry (MCP wire shape) augmented with annotations and role."""
+        title = self.title or self.name
         return {
             "name": self.name,
+            "title": title,
             "description": self.description,
             "inputSchema": self.input_schema(),
-            # Non-standard but harmless hint so agents can pre-filter by role.
+            "annotations": {
+                "title": title,
+                "readOnlyHint": bool(self.read_only),
+                "destructiveHint": bool(self.destructive),
+                "idempotentHint": bool(self.idempotent),
+                "openWorldHint": bool(self.open_world),
+            },
+            # Non-standard hint so agents can pre-filter by role.
             "_meta": {"requiredRole": self.role.value},
         }
 
@@ -73,6 +87,7 @@ _CONFIG_PROP: Dict[str, Dict[str, Any]] = {
             "apply_batch, poison_retries, poison_max_per_run, trail_rotate_mb, txn_apply)."},
     "data_type": {"type": "object", "description": "Ora2Pg-style DATA_TYPE overrides."},
     "modify_type": {"type": "object", "description": "Ora2Pg-style MODIFY_TYPE overrides."},
+    "capability": {"type": "object", "description": "Inline [capability] metadata block."},
 }
 
 
@@ -154,8 +169,10 @@ def _h_doctor(args: Dict[str, Any]) -> Dict[str, Any]:
     checks = [
         ("psycopg", "psycopg (v3)", "target: PG-wire driver [core]"),
         ("oracledb", "oracledb", "source: Oracle / native target [extra: oracle]"),
-        ("pymysql", "pymysql", "source: MySQL [extra: mysql]"),
+        ("pymysql", "pymysql", "source: MySQL / mysql target [extra: mysql]"),
+        ("pymysqlreplication", "mysql-replication", "CDC: MySQL binlog capture [extra: mysql-cdc]"),
         ("pyodbc", "pyodbc", "source: SQL Server [extra: mssql]"),
+        ("heliosdb_nano", "heliosdb_nano", "target/manifest: embedded Nano [extra: nano-embedded]"),
         ("typer", "typer", "CLI [core]"),
         ("rich", "rich", "CLI UX [core]"),
     ]
@@ -186,7 +203,7 @@ def _h_smoke_test(args: Dict[str, Any]) -> Dict[str, Any]:
 def _h_assess(args: Dict[str, Any]) -> Dict[str, Any]:
     from dataclasses import asdict
 
-    from ..assess.report import build_report
+    from ..assess.report import build_report, cached_target_edition
     from ..config.store import build_source_adapter, build_type_registry
     from ..plsql.procedural import build_procedural_gaps
 
@@ -199,7 +216,11 @@ def _h_assess(args: Dict[str, Any]) -> Dict[str, Any]:
         # triggers, mviews, partitions) as gaps so agents get the same triage data
         # the CLI prints — without this the MCP report always shows "gaps": [].
         report = build_report(
-            schema, build_type_registry(cfg), gap_report=build_procedural_gaps(schema))
+            schema,
+            build_type_registry(cfg),
+            edition=cached_target_edition(cfg),
+            gap_report=build_procedural_gaps(schema),
+        )
         data = asdict(report)
         # ``asdict`` keeps the Edition Enum instance; normalize to its value so
         # the result is plain JSON (mirrors assess.render).
@@ -521,24 +542,28 @@ def _h_wizard(args: Dict[str, Any]) -> Dict[str, Any]:
 
 
 # --- catalog -----------------------------------------------------------------
-def build_catalog() -> "ToolRegistry":
-    """Construct the full tool registry with per-tool role gates."""
+def build_catalog(profile: str = "full") -> "ToolRegistry":
+    """Construct the tool registry (``profile='full'|'compact'``) with per-tool RBAC gates."""
     cfg_props = dict(_CONFIG_PROP)
-    reg = ToolRegistry()
+    reg = ToolRegistry(profile=profile)
 
     # viewer (read-only)
     reg.add(Tool("doctor", Role.VIEWER,
                  "Report local environment: core deps + available source-DB drivers.",
-                 _h_doctor, properties={}))
+                 _h_doctor, properties={},
+                 title="Environment doctor", read_only=True, destructive=False, idempotent=True))
     reg.add(Tool("smoke_test", Role.VIEWER,
                  "Connect both ends, detect edition/capabilities, round-trip a tiny COPY.",
-                 _h_smoke_test, properties=dict(cfg_props)))
+                 _h_smoke_test, properties=dict(cfg_props),
+                 title="Connection smoke test", read_only=True, destructive=False, idempotent=True))
     reg.add(Tool("assess", Role.VIEWER,
                  "Inventory + type-mapping + gap/cost assessment of the source schema.",
-                 _h_assess, properties=dict(cfg_props)))
+                 _h_assess, properties=dict(cfg_props),
+                 title="Assess migration", read_only=True, destructive=False, idempotent=True))
     reg.add(Tool("status", Role.VIEWER,
                  "Progress of the current/last migration run from the manifest.",
-                 _h_status, properties=dict(cfg_props)))
+                 _h_status, properties=dict(cfg_props),
+                 title="Migration status", read_only=True, destructive=False, idempotent=True))
     extracts_props = dict(cfg_props)
     extracts_props["lag"] = {
         "type": "boolean",
@@ -548,34 +573,42 @@ def build_catalog() -> "ToolRegistry":
     reg.add(Tool("extracts", Role.VIEWER,
                  "List registered CDC extracts, their capture/apply positions, dead-letter "
                  "counts, and (optionally) replication lag.",
-                 _h_extracts, properties=extracts_props))
+                 _h_extracts, properties=extracts_props,
+                 title="List CDC extracts", read_only=True, destructive=False, idempotent=True))
     reg.add(Tool("test", Role.VIEWER,
                  "TEST: object-inventory diff (source vs target).",
-                 _h_test, properties=dict(cfg_props)))
+                 _h_test, properties=dict(cfg_props),
+                 title="Validate structure", read_only=True, destructive=False, idempotent=True))
     reg.add(Tool("test_count", Role.VIEWER,
                  "TEST_COUNT: row counts on both sides.",
-                 _h_test_count, properties=dict(cfg_props)))
+                 _h_test_count, properties=dict(cfg_props),
+                 title="Validate row counts", read_only=True, destructive=False, idempotent=True))
     sample_props = dict(cfg_props)
     sample_props["sample"] = {"type": "integer",
                               "description": "Rows per table to compare (0 = all).",
                               "default": 1000}
     reg.add(Tool("test_data", Role.VIEWER,
                  "TEST_DATA: ordered, sampled row comparison + checksums.",
-                 _h_test_data, properties=sample_props))
+                 _h_test_data, properties=sample_props,
+                 title="Validate row checksums", read_only=True, destructive=False, idempotent=True))
     reg.add(Tool("test_index", Role.VIEWER,
                  "TEST_INDEX: target-side FK-index sanity (catches a stale/unbackfilled "
                  "FK index).",
-                 _h_test_index, properties=dict(cfg_props)))
+                 _h_test_index, properties=dict(cfg_props),
+                 title="Validate FK indexes", read_only=True, destructive=False, idempotent=True))
     reg.add(Tool("export", Role.VIEWER,
                  "Render the source schema to target DDL; returns the DDL text plus the "
                  "procedural review SQL (does not write server-side files).",
-                 _h_export, properties=dict(cfg_props)))
+                 _h_export, properties=dict(cfg_props),
+                 title="Export target DDL", read_only=True, destructive=False, idempotent=True))
     reg.add(Tool("list_config", Role.VIEWER,
                  "Echo the resolved config (passwords redacted).",
-                 _h_list_config, properties=dict(cfg_props)))
+                 _h_list_config, properties=dict(cfg_props),
+                 title="List config", read_only=True, destructive=False, idempotent=True))
     reg.add(Tool("validate_config", Role.VIEWER,
                  "Validate a config loads and its runtime objects build (no I/O).",
-                 _h_validate_config, properties=dict(cfg_props)))
+                 _h_validate_config, properties=dict(cfg_props),
+                 title="Validate config", read_only=True, destructive=False, idempotent=True))
 
     # operator (+ write/migrate)
     migrate_props = dict(cfg_props)
@@ -584,13 +617,16 @@ def build_catalog() -> "ToolRegistry":
     migrate_props["drop_existing"] = {"type": "boolean", "description": "Drop target tables first."}
     reg.add(Tool("migrate", Role.OPERATOR,
                  "Run a full schema+data migration; returns structured stats.",
-                 _h_migrate, properties=migrate_props))
+                 _h_migrate, properties=migrate_props,
+                 title="Run migration", read_only=False, destructive=True, idempotent=False))
     reg.add(Tool("load", Role.OPERATOR,
                  "Load data (currently runs the full migrate).",
-                 _h_migrate, properties=migrate_props))
+                 _h_migrate, properties=migrate_props,
+                 title="Load data", read_only=False, destructive=True, idempotent=False))
     reg.add(Tool("resume", Role.OPERATOR,
                  "Resume an interrupted migration run from its manifest.",
-                 _h_resume, properties=dict(cfg_props)))
+                 _h_resume, properties=dict(cfg_props),
+                 title="Resume migration", read_only=False, destructive=False, idempotent=True))
 
     # admin (+ CDC capture/apply + config write)
     name_props = dict(cfg_props)
@@ -615,7 +651,8 @@ def build_catalog() -> "ToolRegistry":
     reg.add(Tool("extract", Role.ADMIN,
                  "Capture source changes into the named CDC trail, or manage its lifecycle "
                  "(refresh_tables / drop / purge_applied).",
-                 _h_extract, properties=extract_props, required=["name"]))
+                 _h_extract, properties=extract_props, required=["name"],
+                 title="CDC extract", read_only=False, destructive=True, idempotent=False))
     rep_props = dict(name_props)
     rep_props["reconcile_deletes"] = {
         "type": "boolean",
@@ -626,20 +663,26 @@ def build_catalog() -> "ToolRegistry":
                         "keymove). Set true/false to force.")}
     reg.add(Tool("replicat", Role.ADMIN,
                  "Apply captured CDC changes from the named trail to the target.",
-                 _h_replicat, properties=rep_props, required=["name"]))
+                 _h_replicat, properties=rep_props, required=["name"],
+                 title="CDC replicat", read_only=False, destructive=False, idempotent=True))
     wiz_props = dict(cfg_props)
     wiz_props["output"] = {"type": "string", "description": "Path to write the config TOML.",
                            "default": "config.toml"}
     reg.add(Tool("wizard", Role.ADMIN,
                  "Headless config write: smoke-test a config and persist it.",
-                 _h_wizard, properties=wiz_props))
+                 _h_wizard, properties=wiz_props,
+                 title="Write config", read_only=False, destructive=True, idempotent=False))
     return reg
 
 
 class ToolRegistry:
     """Holds the tools and enforces RBAC on dispatch."""
 
-    def __init__(self) -> None:
+    def __init__(self, profile: str = "full") -> None:
+        prof = (profile or "full").strip().lower()
+        if prof not in ("full", "compact"):
+            raise ValueError("unknown MCP tool profile {!r} (expected 'full' or 'compact')".format(profile))
+        self.profile = prof
         self._tools: "Dict[str, Tool]" = {}
 
     def add(self, tool: Tool) -> None:
@@ -649,14 +692,72 @@ class ToolRegistry:
         return self._tools.get(name)
 
     def names(self) -> List[str]:
+        if self.profile == "compact":
+            return ["a2h", "a2h_list_actions"]
         return sorted(self._tools)
 
     def visible_to(self, principal: Principal) -> List[Tool]:
-        """Tools the principal's role is permitted to call (for ``tools/list``)."""
-        return [t for t in (self._tools[n] for n in self.names())
+        """Underlying tools the principal's role is permitted to call."""
+        return [t for t in (self._tools[n] for n in sorted(self._tools))
                 if principal.role.can(t.role)]
 
     def list_meta(self, principal: Principal) -> List[Dict[str, Any]]:
+        if self.profile == "compact":
+            allowed = self.visible_to(principal)
+            actions = [t.name for t in allowed]
+            return [
+                {
+                    "name": "a2h",
+                    "title": "Any2HeliosDB operations",
+                    "description": (
+                        "Compact gateway dispatching Any2HeliosDB migration, validation, "
+                        "assessment, and CDC actions. Call a2h_list_actions for action schemas."
+                    ),
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "action": {
+                                "type": "string",
+                                "enum": actions,
+                                "description": "Permitted Any2HeliosDB action name.",
+                            },
+                            "args": {
+                                "type": "object",
+                                "description": "Arguments passed to the selected action.",
+                            },
+                        },
+                        "required": ["action"],
+                        "additionalProperties": False,
+                    },
+                    "annotations": {
+                        "title": "Any2HeliosDB operations",
+                        "readOnlyHint": principal.role is Role.VIEWER,
+                        "destructiveHint": principal.role is not Role.VIEWER,
+                        "idempotentHint": False,
+                        "openWorldHint": False,
+                    },
+                    "_meta": {"requiredRole": Role.VIEWER.value, "profile": "compact"},
+                },
+                {
+                    "name": "a2h_list_actions",
+                    "title": "List permitted actions",
+                    "description": "Return Any2HeliosDB actions and metadata permitted for the caller.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {},
+                        "required": [],
+                        "additionalProperties": False,
+                    },
+                    "annotations": {
+                        "title": "List permitted actions",
+                        "readOnlyHint": True,
+                        "destructiveHint": False,
+                        "idempotentHint": True,
+                        "openWorldHint": False,
+                    },
+                    "_meta": {"requiredRole": Role.VIEWER.value, "profile": "compact"},
+                },
+            ]
         return [t.to_meta() for t in self.visible_to(principal)]
 
     def call(self, principal: Principal, name: str, args: Dict[str, Any]) -> Dict[str, Any]:
@@ -666,6 +767,39 @@ class ToolRegistry:
         tool's bar, :class:`KeyError` for an unknown tool, and propagates any
         :class:`Any2HeliosError` from the handler.
         """
+        if self.profile == "compact":
+            if name == "a2h_list_actions":
+                return {
+                    "ok": True,
+                    "actions": [
+                        {
+                            "action": t.name,
+                            "title": t.title or t.name,
+                            "role": t.role.value,
+                            "description": t.description,
+                            "required": list(t.required),
+                            "inputSchema": t.input_schema(),
+                            "annotations": t.to_meta()["annotations"],
+                        }
+                        for t in self.visible_to(principal)
+                    ],
+                }
+            if name == "a2h":
+                payload = args or {}
+                action = payload.get("action")
+                if not isinstance(action, str) or not action:
+                    raise Any2HeliosError("a2h requires a non-empty string 'action'")
+                if action in ("a2h", "a2h_list_actions"):
+                    raise KeyError("unknown action: {}".format(action))
+                sub_args = payload.get("args") or {}
+                if not isinstance(sub_args, dict):
+                    raise Any2HeliosError("a2h 'args' must be an object")
+                return self._call_direct(principal, action, sub_args)
+        return self._call_direct(principal, name, args)
+
+    def _call_direct(
+        self, principal: Principal, name: str, args: Dict[str, Any]
+    ) -> Dict[str, Any]:
         tool = self._tools.get(name)
         if tool is None:
             raise KeyError("unknown tool: {}".format(name))
