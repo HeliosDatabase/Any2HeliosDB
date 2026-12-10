@@ -131,3 +131,74 @@ def test_smoke_test_lost_row_reports_fidelity_false_not_indexerror(monkeypatch):
     # no exception -> the wizard still finished its cleanup and closed both ends
     assert tgt.executed.count("DROP TABLE IF EXISTS _a2h_smoke") == 2
     assert src.closed and tgt.closed
+
+
+def test_prompt_source_accepts_postgresql(monkeypatch):
+    from any2heliosdb.constants import SourceDialect
+
+    answers = iter(["postgresql", "db.local", "alice", "", "secretpw", "appdb", "sales"])
+    monkeypatch.setattr(wizard.Prompt, "ask", lambda *a, **k: next(answers))
+    monkeypatch.setattr(wizard.IntPrompt, "ask", lambda *a, **k: 5432)
+
+    sc = wizard._prompt_source()
+    assert sc.dialect is SourceDialect.POSTGRESQL
+    assert sc.host == "db.local"
+    assert sc.port == 5432
+    assert sc.user == "alice"
+    assert sc.database == "appdb"
+    assert sc.schema == "sales"
+
+
+def test_prompt_target_accepts_mysql_and_nano_embedded(monkeypatch):
+    from any2heliosdb.constants import TargetDriverKind
+
+    mysql_answers = iter(["mysql", "127.0.0.1", "tgtdb", "root", "MYSQL_PW"])
+    monkeypatch.setattr(wizard.Prompt, "ask", lambda *a, **k: next(mysql_answers))
+    monkeypatch.setattr(wizard.IntPrompt, "ask", lambda *a, **k: 3306)
+    tc_mysql = wizard._prompt_target()
+    assert tc_mysql.driver is TargetDriverKind.MYSQL
+    assert tc_mysql.port == 3306
+    assert tc_mysql.dbname == "tgtdb"
+    assert tc_mysql.password_env == "MYSQL_PW"
+
+    emb_answers = iter(["nano_embedded", "/tmp/my.nano"])
+    monkeypatch.setattr(wizard.Prompt, "ask", lambda *a, **k: next(emb_answers))
+    tc_emb = wizard._prompt_target()
+    assert tc_emb.driver is TargetDriverKind.NANO_EMBEDDED
+    assert tc_emb.dbname == "/tmp/my.nano"
+    assert tc_emb.port == 0
+
+
+def test_run_wizard_prompts_and_persists_output_dir(tmp_path, monkeypatch):
+    from any2heliosdb.config.store import load_config
+
+    cfg_path = tmp_path / "wizard_config.toml"
+    custom_out = str(tmp_path / "custom_out")
+    answers = iter([
+        "postgresql", "127.0.0.1", "postgres", "PG_PW", "pagila", "public",
+        "psycopg", "127.0.0.1", "helios", "postgres", "",
+        custom_out,
+    ])
+    ports = iter([5432, 5432])
+    monkeypatch.setattr(wizard.Prompt, "ask", lambda *a, **k: next(answers))
+    monkeypatch.setattr(wizard.IntPrompt, "ask", lambda *a, **k: next(ports))
+    monkeypatch.setattr(
+        wizard,
+        "smoke_test",
+        lambda cfg: {
+            "target_edition": "nano",
+            "copy_from_stdin": True,
+            "copy_binary": True,
+            "batch_upsert": True,
+            "enforces_check": True,
+            "enforces_fk": True,
+            "null_empty_fidelity": True,
+        },
+    )
+
+    wizard.run_wizard(str(cfg_path))
+    loaded = load_config(str(cfg_path))
+    assert loaded.options.output_dir == custom_out
+    assert loaded.capability["target_edition"] == "nano"
+    assert loaded.capability["copy_binary"] is True
+    assert loaded.capability["batch_upsert"] is True

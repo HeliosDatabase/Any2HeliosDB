@@ -206,6 +206,78 @@ def _parse_txn_boundary(data: str) -> "Optional[Tuple[str, Optional[int]]]":
     return None
 
 
+def _split_update_sections(rest: str) -> Tuple[Optional[str], str]:
+    """Split a ``test_decoding`` UPDATE payload into ``(old_fields, new_fields)``.
+
+    Scans outside single-quoted string literals, double-quoted identifiers, and
+    bracketed type names so a quoted column value containing ``new-tuple:`` or
+    ``old-key:`` never splits the payload in the wrong place.
+    """
+    n = len(rest)
+    i = 0
+    in_sq = False
+    in_dq = False
+    bracket_depth = 0
+    new_marker = "new-tuple:"
+    new_idx: Optional[int] = None
+    while i < n:
+        ch = rest[i]
+        if in_sq:
+            if ch == "'":
+                if i + 1 < n and rest[i + 1] == "'":
+                    i += 2
+                    continue
+                in_sq = False
+            i += 1
+            continue
+        if in_dq:
+            if ch == '"':
+                if i + 1 < n and rest[i + 1] == '"':
+                    i += 2
+                    continue
+                in_dq = False
+            i += 1
+            continue
+        if ch == "'":
+            in_sq = True
+            i += 1
+            continue
+        if ch == '"':
+            in_dq = True
+            i += 1
+            continue
+        if ch == "[":
+            bracket_depth += 1
+            i += 1
+            continue
+        if ch == "]":
+            if bracket_depth > 0:
+                bracket_depth -= 1
+            i += 1
+            continue
+        if (
+            bracket_depth == 0
+            and (i == 0 or rest[i - 1].isspace())
+            and rest.startswith(new_marker, i)
+        ):
+            after_marker = i + len(new_marker)
+            if after_marker == n or rest[after_marker].isspace():
+                new_idx = i
+                break
+        i += 1
+    if new_idx is None:
+        return None, rest
+    old_part = rest[:new_idx].strip()
+    new_part = rest[new_idx + len(new_marker):].strip()
+    for prefix in ("old-key:", "old-tuple:"):
+        if old_part.startswith(prefix) and (
+            len(old_part) == len(prefix) or old_part[len(prefix)].isspace()
+        ):
+            old_part = old_part[len(prefix):].strip()
+            break
+    return old_part, new_part
+
+
 def parse_change(data: str, schema: str, pk_by_table: Dict[str, List[str]],
                  known_tables) -> "ChangeRecord | None":
     """Parse one ``test_decoding`` output line into a ChangeRecord, or None for a
@@ -224,17 +296,18 @@ def parse_change(data: str, schema: str, pk_by_table: Dict[str, List[str]],
         return None
     if op == "DELETE":
         return ChangeRecord(op=DELETE, schema=schema, table=tbl, key=parse_fields(rest))
-    # INSERT or UPDATE. The key-changed UPDATE form is
-    # "old-key: <pre-image> new-tuple: <post-image>". ``key`` always carries the
-    # NEW/current identity; when the PK actually moved we also record the old
-    # identity in ``before_key`` so the replicat drops the orphaned old-key row.
+    # INSERT or UPDATE. The key-changed / REPLICA IDENTITY FULL UPDATE form is
+    # "old-key: <pre-image> new-tuple: <post-image>" (or old-tuple:). ``key``
+    # always carries the NEW/current identity; when the PK actually moved we also
+    # record the old identity in ``before_key`` so the replicat drops the orphaned
+    # old-key row.
     before_key: Dict[str, object] = {}
-    if "new-tuple:" in rest:
-        oldpart, newpart = rest.split("new-tuple:", 1)
+    oldpart, newpart = _split_update_sections(rest) if op == "UPDATE" else (None, rest)
+    if oldpart is not None:
         after = parse_fields(newpart)
         # old-key/old-tuple is the pre-image: just the PK under the default
         # REPLICA IDENTITY, or every column under FULL — keep only the key cols.
-        old = parse_fields(oldpart.replace("old-key:", "", 1))
+        old = parse_fields(oldpart)
         # A PK component the UPDATE did not touch is emitted as an unchanged-TOAST
         # datum and therefore OMITTED from the after-image (parse_fields drops it).
         # Its value is unchanged, so it equals the pre-image's — recover it from

@@ -45,6 +45,7 @@ class TargetDriverKind(str, Enum):
     PSYCOPG = "psycopg"
     NATIVE = "native"
     MYSQL = "mysql"
+    NANO_EMBEDDED = "nano_embedded"
 
 
 class ExportType(str, Enum):

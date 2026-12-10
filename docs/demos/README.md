@@ -53,6 +53,7 @@ containers, and `/tmp` working dirs. Each `record-*.sh` resets to a clean state
 source DB) and then drives `record` → `demo` under asciinema. The configs pass DB
 passwords by env-var reference only (`password_env`); no secrets are committed.
 
-To adapt them, point the configs at your own source + a HeliosDB-Nano ≥ 3.60.4, set
-the password env vars, and run the relevant `demo-*.sh` directly (no recording) or a
-`record-*.sh` to produce a fresh `.cast`.
+To adapt them, point the configs at your own source + a HeliosDB-Nano `v5.0.1`
+(`>= 3.60.7` minimum for concurrent chunks), set the password env vars, and run
+the relevant `demo-*.sh` directly (no recording) or a `record-*.sh` to produce a
+fresh `.cast`.

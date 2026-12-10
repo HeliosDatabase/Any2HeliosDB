@@ -1,9 +1,9 @@
 # Migrating to PostgreSQL (a2h as an Ora2Pg replacement)
 
 Any2HeliosDB targets **any PostgreSQL-wire server** through its `psycopg` driver.
-HeliosDB (Nano/Lite/Full) is one such target; **stock PostgreSQL is another** —
-so a2h migrates `Oracle / MySQL / SQL Server → PostgreSQL` with no extra code and
-the same pipeline you use for HeliosDB: parallel + resumable load, `test` /
+**HeliosDB-Nano (`v5.0.1`)** is one primary target; **stock PostgreSQL (14–18)**
+is another — so a2h migrates `Oracle / MySQL / SQL Server → PostgreSQL` with no
+extra code and the same pipeline: parallel + resumable load, `test` /
 `test-count` / `test-data` validation, and CDC.
 
 Because PostgreSQL is the reference implementation of the wire and SQL surface,
@@ -76,7 +76,7 @@ SQL Server sources.
 ## Notes & differences from a HeliosDB target
 
 - **Capability probe** reports `edition = postgres` for a stock PostgreSQL server
-  (HeliosDB reports `nano`/`lite`/`full`). Capabilities are always discovered by
+  (HeliosDB-Nano reports `nano`). Capabilities are always discovered by
   the probe at connect time, never assumed from this label.
 - **Parameter encoding.** The driver text-encodes a few binary-prone parameter
   types (`datetime`, `Decimal`) for portability across HeliosDB editions. This is
@@ -92,4 +92,4 @@ SQL Server sources.
 - `docs/guides/getting-started.md` — first migration walkthrough.
 - `docs/guides/configuration.md` — full `config.toml` reference.
 - `docs/reference/type-mapping.md` — per-dialect type rules.
-- `docs/migration/oracle-to-heliosdb-full.md` — the HeliosDB-target variant.
+- `docs/migration/oracle-to-heliosdb-nano.md` — the HeliosDB-Nano target variant.

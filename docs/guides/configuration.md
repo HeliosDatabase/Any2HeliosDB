@@ -13,7 +13,7 @@ and the optional `[data_type]`, `[modify_type]`, and `[capability]`.
 
 | Field | Type | Default | Notes |
 |---|---|---|---|
-| `dialect` | string | `oracle` | `oracle` \| `mysql` \| `postgresql` \| `mssql` — all four validated end-to-end (see the [README compatibility matrix](../../README.md#compatibility-matrix)). `postgresql` reads a PostgreSQL/HeliosDB server *out* (the migrate-back / PG-wire source); the wizard menu offers oracle/mysql/mssql, so hand-write `postgresql`. |
+| `dialect` | string | `oracle` | `oracle` \| `mysql` \| `postgresql` \| `mssql` — all four validated end-to-end (see the [README compatibility matrix](../../README.md#source-dialect--runnable-target-matrix)). `postgresql` reads a PostgreSQL / HeliosDB-Nano server *out* (all four dialects are offered by `a2h wizard`). |
 | `host` | string | `127.0.0.1` | Source host. |
 | `port` | int | `1521` | Source port (Oracle 1521, MySQL 3306, PostgreSQL 5432, MSSQL 1433). |
 | `service_name` | string | — | **Oracle**: connect by service name (e.g. `XEPDB1`). |
@@ -42,7 +42,7 @@ put it on `LD_LIBRARY_PATH`). The env vars `A2H_ORACLE_THICK=1` and
 
 | Field | Type | Default | Notes |
 |---|---|---|---|
-| `driver` | string | `psycopg` | `psycopg` (PG-wire, every edition, default), `mysql` (MySQL-wire migrate-back sink), or `native` (Oracle-wire, experimental) — see [Driver selection](#driver-selection). |
+| `driver` | string | `psycopg` | `psycopg` (PG-wire, Nano / Stock PG, default), `nano_embedded` (in-process `.nano` RocksDB store), `mysql` (MySQL-wire migrate-back sink), or `native` (Oracle-wire, experimental) — see [Driver selection](#driver-selection). |
 | `host` | string | `127.0.0.1` | HeliosDB host. |
 | `port` | int | `5432` | HeliosDB PG-wire port. |
 | `dbname` | string | `postgres` | Target database name. |
@@ -61,6 +61,8 @@ put it on `LD_LIBRARY_PATH`). The env vars `A2H_ORACLE_THICK=1` and
 | `parallelism` | int | `4` | Number of parallel load workers; the loader aims for ~`parallelism × chunks_per_worker` chunks per table. |
 | `chunks_per_worker` | int | `2` | Target PK-range chunks **per worker**: the loader splits each table into ~`parallelism × chunks_per_worker` chunks. More chunks smooth per-worker skew (one big chunk finishing last) at the cost of more chunk bookkeeping. **Plan-affecting**: it joins the loader's config hash, so changing it resets the run rather than replaying a stale chunk plan (contrast `batch_size`, which does not). |
 | `prefer_copy` | bool | `true` | Use COPY when the target's probe reports `copy_from_stdin`; otherwise INSERT. |
+| `copy_format` | string | `auto` | COPY wire format: `auto` (use `WITH (FORMAT binary)` + `set_types` when `copy_binary = true` and every column OID is binary-safe, else text `COPY`), `binary`, or `text`. |
+| `bulk_load_gucs` | bool | `true` | On HeliosDB-Nano (`edition == nano`), best-effort `SET bulk_load_mode = true` and `SET helios.fk_validation = 'off'` around bulk `COPY` / `load_range` / `insert_rows` calls outside chunk transactions, resetting cleanly in `finally`. |
 | `preserve_case` | bool | `false` | `false` lowercases all identifiers (Ora2Pg `PRESERVE_CASE` off) so they stay unquoted; `true` keeps source case (quoted). |
 | `drop_existing` | bool | `true` | `DROP TABLE … CASCADE` before re-creating on `migrate` (ignored by `resume`). |
 | `manifest_backend` | string | `sqlite` | Resumable-load ledger store: `sqlite` (stdlib, zero-friction default) or `nano` (embedded HeliosDB-Nano, in-process). See below. |
@@ -183,47 +185,34 @@ empty (you'll get an auth failure). A literal `password` is only consulted when
 
 ```toml
 [target]
-driver = "psycopg"     # default, validated, every edition
-# driver = "mysql"     # validated, MySQL-wire migrate-back / heterogeneous sink
-# driver = "native"    # experimental, Oracle-wire, Lite/Full only
+driver = "psycopg"         # default, validated (HeliosDB-Nano v5.0.1 / Stock PG 14-18)
+# driver = "nano_embedded" # in-process HeliosDB-Nano .nano directory
+# driver = "mysql"         # validated, MySQL-wire migrate-back / heterogeneous sink
+# driver = "native"        # experimental, Oracle-wire
 ```
 
-| | `psycopg` | `mysql` | `native` |
-|---|---|---|---|
-| Wire protocol | PostgreSQL | MySQL (`PyMySQL`) | Oracle TNS (`oracledb`) |
-| Target | Nano / Lite / Full / stock PostgreSQL | a MySQL 8 server | Lite / Full (Oracle-wire) |
-| Bulk load | COPY (fast path) or INSERT | `INSERT … ON DUPLICATE KEY UPDATE` — no COPY | array INSERT (`executemany`) — no COPY |
-| Identifiers | lowercased (unless `preserve_case`) | backtick-quoted | source (upper) case, quoted |
-| Dialect translation | the **tool** translates the source dialect → PG | the **tool** translates → MySQL | **HeliosDB** translates (tool sends near-passthrough Oracle SQL) |
-| Status | **validated** | **validated** — heterogeneous / migrate-back (data flows *out* of HeliosDB, the GoldenGate-reverse direction) | **experimental** — live parity test blocked on a HeliosDB Oracle-listener TNS-version handshake |
-
-The `mysql` driver is the **migrate-back / heterogeneous** sink: it writes to a
-MySQL 8 server over the MySQL wire, so data can flow back *out* of HeliosDB (or
-straight Oracle → MySQL). It is validated as the sink for Oracle→MySQL and
-HeliosDB→MySQL (see [Worked examples, scenario 3](examples.md#scenario-3)).
-
-The `native` driver is the purest expression of the
-[design principle](../../README.md#design-principle-a-thin-translation-layer-over-a-runtime-probe)
-— it transforms almost nothing and lets HeliosDB's in-database Oracle
-compatibility do the work. It is code-complete and unit-tested; use `psycopg` for
-production until the TNS handshake fix ships. Selecting `native` with a non-Oracle
-source raises a config error.
+| | `psycopg` | `nano_embedded` | `mysql` | `native` |
+|---|---|---|---|---|
+| Wire protocol | PostgreSQL | In-process FFI (`heliosdb-nano-embedded >= 5.0.1`) | MySQL (`PyMySQL`) | Oracle TNS (`oracledb`) |
+| Target | HeliosDB-Nano `v5.0.1` / stock PostgreSQL 14–18 | Local `.nano` RocksDB directory (`dbname`) | A MySQL 8 server | Experimental Oracle-wire listener |
+| Bulk load | Text & Binary `COPY` or INSERT | Batched `execute_many` + `flush` | `INSERT … ON DUPLICATE KEY UPDATE` — no COPY | Array INSERT — no COPY |
+| Identifiers | lowercased (unless `preserve_case`) | lowercased (unless `preserve_case`) | backtick-quoted | source (upper) case, quoted |
+| Dialect translation | **tool** translates source -> PG | **tool** translates source -> PG | **tool** translates -> MySQL | Oracle SQL passthrough |
+| Status | **validated** | **validated** (requires `nano-embedded` extra) | **validated** — migrate-back sink | **experimental** |
 
 ## Tuning
 
-- **`parallelism`** — raise for wide PK ranges and a target that handles
-  concurrent transactions (Full); the loader makes ~`parallelism × chunks_per_worker`
-  chunks per table. On **Lite**, concurrent transactions are rejected today, so
-  chunks may fail under contention and are then re-run by the automatic
-  **serial-retry** pass — the load still converges. There is no benefit to a high
-  `parallelism` on Lite; `1` avoids the wasted parallel attempt.
+- **`parallelism`** — raise for wide PK ranges on HeliosDB-Nano (`>= 3.60.7` / `v5.0.1`)
+  and stock PostgreSQL; the loader makes ~`parallelism × chunks_per_worker`
+  chunks per table. On older single-writer targets (`concurrent_writes = false`),
+  the loader serializes chunks automatically.
 - **`chunks_per_worker`** — chunks per worker (default `2`); more chunks smooth
   per-worker skew but add bookkeeping. Because it sets the chunk **count**, it is
   plan-affecting — changing it across a `resume` resets the run (re-plans from
   scratch) rather than replaying the old plan.
-- **`prefer_copy`** — leave `true`. The probe disables COPY automatically where the
-  target lacks it (Nano), falling back to INSERT. Set `false` only to force INSERT
-  for debugging.
+- **`prefer_copy`** — leave `true` (and `copy_format = "auto"`). The probe
+  enables streaming text and binary `COPY` wherever supported (`v5.0.1` Nano and
+  stock PG) and falls back to `INSERT` only on pre-COPY targets.
 - **`preserve_case`** — leave `false` unless you specifically need case-sensitive,
   quoted identifiers on the target. With `false`, `EMPLOYEES` becomes `employees`
   and needs no quoting.

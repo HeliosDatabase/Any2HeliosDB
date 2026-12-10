@@ -57,11 +57,8 @@ Oracle folds the empty string `''` to `NULL`. The tool **preserves whatever
 Oracle returns**: a column that is `NULL` in Oracle lands as SQL `NULL`; a genuine
 empty string (where one exists) is kept distinct from `NULL`. The wizard's smoke
 test explicitly round-trips a `('', NULL)` pair to prove the target keeps them
-distinct (`null_empty_fidelity`).
-
-Edition caveat: **HeliosDB-Full folds `'' → NULL` on COPY load** (Oracle-compatible,
-benign for Oracle migrations); **Nano and Lite keep `'' ≠ NULL`**. See the
-[Full migration guide](../migration/oracle-to-heliosdb-full.md).
+distinct (`null_empty_fidelity`). HeliosDB-Nano and stock PostgreSQL keep
+`'' != NULL`.
 
 ## Defaults that are rewritten
 
@@ -69,10 +66,10 @@ Column defaults are mostly replayed verbatim. The PG-path emitter rewrites only 
 always-safe Oracle defaults
 ([`emit/ddl.py`](../../src/any2heliosdb/emit/ddl.py) `_translate_default`):
 
-| Oracle default | HeliosDB default |
+| Oracle default | HeliosDB-Nano / PG default |
 |---|---|
 | `SYSDATE` / `SYSTIMESTAMP` / `CURRENT_TIMESTAMP` | `CURRENT_TIMESTAMP` |
-| `SYS_GUID()` / `SYS_GUID` | `gen_random_uuid()` |
+| `SYS_GUID()` / `SYS_GUID` | `gen_random_uuid()` (or `uuidv7()` when `prefer_uuidv7=True`) |
 
 A `NULL` or empty default string is dropped (the column simply has no default).
 

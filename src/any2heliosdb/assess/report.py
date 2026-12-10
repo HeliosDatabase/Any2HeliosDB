@@ -17,13 +17,14 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
-from ..constants import Edition
+from ..constants import Edition, TargetDriverKind
 from ..core.catalog_model import Schema
+from ..plsql.cost import score_routine, to_person_days
 from ..typemap.registry import TypeRegistry
 from .inventory import schema_inventory
 
-# Placeholder cost weights (person-days). Real PL/SQL cost replaces these once
-# the plsql module's gap report is wired in.
+# Base effort weights (person-days). Routine complexity adds weighted construct
+# cost from plsql.cost.score_routine / to_person_days.
 _COST_PER_ROUTINE = 0.25
 _COST_PER_TRIGGER = 0.1
 _COST_PER_MVIEW = 0.1
@@ -40,6 +41,26 @@ class AssessmentReport:
     type_provenance: List[Dict[str, Any]] = field(default_factory=list)
     cost_person_days: float = 0.0
     gaps: List[Dict[str, Any]] = field(default_factory=list)
+    routine_costs: List[Dict[str, Any]] = field(default_factory=list)
+    readiness_pct: float = 100.0
+
+
+def cached_target_edition(cfg: Any) -> Edition:
+    """Resolve target edition from cached ``[capability]`` metadata or driver kind."""
+    cap = getattr(cfg, "capability", None) or {}
+    raw = cap.get("target_edition") if isinstance(cap, dict) else None
+    if raw:
+        try:
+            return Edition(str(raw).strip().lower())
+        except ValueError:
+            pass
+    driver = getattr(getattr(cfg, "target", None), "driver", None)
+    if (
+        driver == TargetDriverKind.NANO_EMBEDDED
+        or getattr(driver, "value", driver) == TargetDriverKind.NANO_EMBEDDED.value
+    ):
+        return Edition.NANO
+    return Edition.UNKNOWN
 
 
 def _gaps_to_list(gap_report: Optional[Any]) -> List[Dict[str, Any]]:
@@ -111,15 +132,41 @@ def build_report(
                 }
             )
 
+    routine_costs: List[Dict[str, Any]] = []
+    routine_days_total = 0.0
+    for routine in schema.routines:
+        units = score_routine(routine.body or "")
+        days = round(_COST_PER_ROUTINE + to_person_days(units), 2)
+        routine_days_total += days
+        routine_costs.append(
+            {
+                "name": routine.name,
+                "kind": getattr(routine.kind, "value", str(routine.kind)),
+                "units": units,
+                "person_days": days,
+            }
+        )
+
     partitioned = sum(
         1 for t in schema.tables if getattr(t.options, "partition", None) is not None)
     cost_person_days = round(
-        _COST_PER_ROUTINE * len(schema.routines)
+        routine_days_total
         + _COST_PER_TRIGGER * len(schema.triggers)
         + _COST_PER_MVIEW * len(schema.mviews)
         + _COST_PER_PARTITIONED * partitioned,
         2,
     )
+    gaps = _gaps_to_list(gap_report)
+    total_objs = max(
+        1,
+        len(schema.tables)
+        + len(schema.views)
+        + len(schema.sequences)
+        + len(schema.routines)
+        + len(schema.triggers)
+        + len(schema.mviews),
+    )
+    readiness_pct = round(max(0.0, 100.0 * (1.0 - min(len(gaps), total_objs) / total_objs)), 1)
 
     return AssessmentReport(
         source_dialect=registry.dialect.value,
@@ -127,5 +174,7 @@ def build_report(
         inventory=inventory,
         type_provenance=type_provenance,
         cost_person_days=cost_person_days,
-        gaps=_gaps_to_list(gap_report),
+        gaps=gaps,
+        routine_costs=routine_costs,
+        readiness_pct=readiness_pct,
     )

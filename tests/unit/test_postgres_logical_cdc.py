@@ -319,3 +319,43 @@ def test_capture_untagged_before_any_begin_and_after_malformed_xid():
     assert [r.txn_id for r in records] == [None, None]
     # Untagged records are never terminators (they apply per-record via the barrier).
     assert [r.txn_end for r in records] == [False, False]
+
+
+def test_parse_change_update_ignores_new_tuple_inside_quoted_value():
+    rec = parse_change(
+        "table public.actor: UPDATE: actor_id[integer]:201 "
+        "first_name[character varying]:'new-tuple: actor_id[integer]:999 old-key: actor_id[integer]:888'",
+        "public", PK, KNOWN,
+    )
+    assert rec is not None and rec.op == UPDATE
+    assert rec.key == {"actor_id": 201}
+    assert rec.before_key == {}
+    assert rec.after["first_name"] == "new-tuple: actor_id[integer]:999 old-key: actor_id[integer]:888"
+
+
+def test_parse_change_key_changed_update_with_quoted_markers_in_both_images():
+    rec = parse_change(
+        "table public.actor: UPDATE: old-key: actor_id[integer]:201 "
+        "first_name[character varying]:'pre new-tuple: x' "
+        "new-tuple: actor_id[integer]:202 "
+        "first_name[character varying]:'post old-key: y'",
+        "public", PK, KNOWN,
+    )
+    assert rec is not None and rec.op == UPDATE
+    assert rec.key == {"actor_id": 202}
+    assert rec.before_key == {"actor_id": 201}
+    assert rec.after["first_name"] == "post old-key: y"
+
+
+def test_parse_change_replica_identity_full_old_tuple_marker():
+    rec = parse_change(
+        "table public.actor: UPDATE: old-tuple: actor_id[integer]:201 "
+        "first_name[character varying]:'Old' "
+        "new-tuple: actor_id[integer]:202 "
+        "first_name[character varying]:'New'",
+        "public", PK, KNOWN,
+    )
+    assert rec is not None and rec.op == UPDATE
+    assert rec.key == {"actor_id": 202}
+    assert rec.before_key == {"actor_id": 201}
+    assert rec.after["first_name"] == "New"

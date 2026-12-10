@@ -3,6 +3,30 @@
 All notable changes to Any2HeliosDB are documented here. This project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [1.5.0] — 2026-12-10
+
+### Added
+- **HeliosDB-Nano `v5.0.1` capability & fast-path support:**
+  - Wired `PsycopgDriver` for OID-verified **binary `COPY FROM STDIN`** (`WITH (FORMAT binary)` + `cp.set_types(oids)`) when `copy_binary = true` and `[options].copy_format = "auto"|"binary"`, falling back seamlessly to text `COPY` for non-binary-safe wire types.
+  - Added session-scoped Nano bulk-load GUC optimization (`[options].bulk_load_gucs = true`): best-effort `SET bulk_load_mode = true` and `SET helios.fk_validation = 'off'` outside chunk transactions, restoring in `finally`.
+  - Added capability-gated multi-row `INSERT ... ON CONFLICT (...) DO UPDATE` and batched `DELETE` in `PsycopgDriver.upsert` / `delete_keys` (250 rows/stmt when `batch_upsert = true`).
+  - Expanded live capability probes for `batch_upsert`, `alter_add_pk` (`ALTER TABLE ... ADD PRIMARY KEY`), `uuidv7()`, `JSON_TABLE`, and TTL database branches (`CREATE DATABASE BRANCH ... WITH (expires_in = ..., label = ...)`).
+  - Promoted `heliosdb_nano.EmbeddedDatabase` from manifest-only storage into first-class **`TargetDriverKind.NANO_EMBEDDED`** (`target.driver = "nano_embedded"`) for zero-TCP writes into local `.nano` RocksDB directories (`heliosdb-nano-embedded >= 5.0.1`).
+- **MCP ecosystem & CodeKB-MCP `v0.3.0` parity:**
+  - Updated MCP `initialize` version negotiation (`2025-06-18`, `2025-03-26`, `2024-11-05`), added standard MCP `title` + `annotations` (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`), and enforced `additionalProperties: false` across all tool schemas.
+  - Added `--tool-profile compact|full` (exposing single-tool `a2h(action, args)` + `a2h_list_actions` with per-action RBAC enforcement) and refused non-loopback HTTP binds by default unless `--allow-non-loopback` or `A2H_ALLOW_NON_LOOPBACK_HTTP=1`.
+  - Added constant-time Bearer token comparison (`hmac.compare_digest`), Official MCP Registry (`server.json` + `mcp-name` ownership token), `glama.json`, `.claude-plugin/plugin.json` + `skills/any2heliosdb/SKILL.md`, and multi-arch `Dockerfile`.
+- **Assessment & UX improvements:**
+  - Wired weighted `plsql.cost` construct scoring into `assess/report.py` (`routine_costs` + `readiness_pct`), added `cached_target_edition()`, and upgraded `render_html()` into a self-contained executive migration scorecard.
+  - Added `--format / -f` (`text|json|html`) to `a2h report`, `postgresql` source + `mysql` / `nano_embedded` targets + `output_dir` prompt to `a2h wizard`, `mysql-replication` and `heliosdb_nano` checks to `a2h doctor`, and Python `3.13` classifier + `/llms.txt`.
+- **Prior unreleased `main` hardening (since `v1.4.0`):**
+  - P0 CDC data-loss fixes (atomic binlog posfile, unchanged-TOAST preservation, PK-move barrier + epoch tracking), Tier-2 bounded CDC capture/apply, poison dead-letter policy, trail rotation, slot teardown lifecycle, per-source-transaction atomic apply (`txn_apply = "auto"`), streaming row-hash validation, resume drift + salvage mode, `chunks_per_worker`, timeout tunables, and MCP `export` + `test_index`.
+
+### Fixed
+- Anchored Nano version-banner parsing (`parse_nano_version`) explicitly to `HeliosDB Nano <X.Y.Z>` in both `target/base.py` and `cdc/engine.py` so PostgreSQL compatibility prefixes never shadow the Nano version.
+- Replaced raw string splitting of `new-tuple:` / `old-key:` in PostgreSQL `test_decoding` `UPDATE` parsing (`cdc/sources/postgres_logical.py`) with quote- and bracket-aware scanning.
+- Align public documentation to runnable targets (**HeliosDB-Nano `v5.0.1`**, **Stock PostgreSQL `14–18`**, and **MySQL 8** migrate-back).
+
 ## [1.4.0] — 2026-07-04
 
 ### Added

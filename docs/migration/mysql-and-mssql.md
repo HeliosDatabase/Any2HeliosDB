@@ -1,12 +1,11 @@
 # Migrating MySQL and SQL Server
 
-## MySQL → HeliosDB — validated ✅
+## MySQL → HeliosDB-Nano / PostgreSQL — validated ✅
 
 MySQL is a first-class source: the adapter introspects `information_schema` into
 the same canonical IR as Oracle, so the whole pipeline (assess → migrate →
-validate → resume) and the `psycopg` target driver work unchanged across
-**Nano / Lite / Full**. Validated end-to-end (migrate + `test-count` +
-`test-data`, 0 mismatches) on all three editions.
+validate → resume) and the `psycopg` / `nano_embedded` target drivers work
+unchanged. Validated end-to-end (migrate + `test-count` + `test-data`, 0 mismatches).
 
 ### Quick start
 
@@ -81,7 +80,7 @@ The MSSQL adapter (`sources/mssql/adapter.py`, via **pyodbc**) introspects
 NVARCHAR byte→char and `MAX`-sentinel handling so the type map matches), primary
 keys, foreign keys (the **actual referenced columns**), indexes, and views — and
 the whole pipeline runs unchanged. Validated end-to-end (migrate + `test` /
-`test-count` / `test-data`) against **SQL Server 2022 → HeliosDB-Full**.
+`test-count` / `test-data`) against PG-wire targets.
 
 ```bash
 pip install -e ".[mssql]"            # pyodbc + a Microsoft ODBC driver (msodbcsql18)

@@ -1,32 +1,31 @@
 # Oracle → HeliosDB-Nano
 
-**Status: ✅ validated** for migrate + validation + resume via the `psycopg`
-driver, against Oracle 21c XE. Load is **INSERT-based** (Nano has no COPY). CDC
-apply requires **Nano ≥ 3.58.5**.
-
-Nano is the Apache edition. The a2h integration suite passes against a current
-Nano build: migrate + validate, the wizard smoke test, and resumable migrate +
-resume.
+**Status: ✅ validated** for schema + bulk `COPY` migrate + validation + resume +
+CDC via the `psycopg` driver (or in-process via `nano_embedded`), targeting
+**HeliosDB-Nano `v5.0.1`**.
 
 ## Prerequisites
 
-- **HeliosDB-Nano 3.58.5 or newer** — and **≥ 3.60.4 if the schema has
-  sequences** (CREATE SEQUENCE / `DEFAULT nextval` is a Nano 3.60.0 feature; 3.60.4
-  is the recommended floor as it folds the ROLLBACK-TO-SAVEPOINT and
-  `column_default` catalog fixes). See
-  [HeliosDB compatibility](../heliosdb-compatibility.md) for the capability probe
-  and minimum builds. Keep Nano current — older builds may have target-side gaps
-  that current releases have closed.
+- **HeliosDB-Nano `v5.0.1`** (recommended). Historically, CDC apply requires
+  `>= 3.58.5`, sequences require `>= 3.60.4`, concurrent writes require `>= 3.60.7`,
+  and `5.0.1` adds text + binary `COPY FROM STDIN`, `bulk_load_mode`, multi-row
+  `ON CONFLICT`, compiled PL/pgSQL register VM, `uuidv7()`, `JSON_TABLE`,
+  `ALTER TABLE ... ADD PRIMARY KEY`, and TTL branches.
 - An Oracle source you can introspect and read.
 - `pip install -e ".[oracle]"`; verify with `a2h doctor`.
 
-Nano's server banner looks like `16.0 (HeliosDB Nano 3.58.5)`; the probe
+Nano's server banner looks like `16.0 (HeliosDB Nano 5.0.1)`; the probe
 classifies it as `nano`.
 
 ## Driver choice
 
-Use **`psycopg`** — it is the only driver for Nano. The `native` (Oracle-wire)
-driver does **not** apply to Nano (no Oracle listener; it is Lite/Full-only).
+- **`psycopg`** (recommended for PG-wire server connections) — streams data via
+  `COPY ... FROM STDIN` (text or OID-verified `FORMAT binary`), wraps bulk loads
+  in `SET bulk_load_mode = true`, and runs concurrent chunk workers automatically
+  on Nano `>= 3.60.7`.
+- **`nano_embedded`** — opens a local `.nano` RocksDB directory in-process via
+  `heliosdb_nano.EmbeddedDatabase` and writes via batched `execute_many()` +
+  `flush()` (zero TCP hop; requires `heliosdb-nano-embedded>=5.0.1`).
 
 ```toml
 [target]
@@ -38,22 +37,30 @@ user = "postgres"
 password_env = "HELIOS_PW"    # omit for a trust Nano
 ```
 
-## Load mode: INSERT, not COPY
+Or for an embedded `.nano` directory:
 
-Nano has **no COPY FROM STDIN**, so the capability probe reports
-`copy_from_stdin = false` and the loader automatically uses the **batched INSERT**
-path (per-row synchronous execute). You'll see `load_mode=insert`:
+```toml
+[target]
+driver = "nano_embedded"
+dbname = "./helios.nano"
+```
+
+## Load mode: streaming `COPY FROM STDIN` + `bulk_load_mode`
+
+On Nano `v5.0.1`, the capability probe reports `copy_from_stdin = true`,
+`copy_binary = true`, and `concurrent_writes = true`, so `migrate` loads via
+streaming `COPY` (selecting `WITH (FORMAT binary)` automatically when every
+column OID is binary-safe under `copy_format = "auto"`) with `SET bulk_load_mode = true`:
 
 ```
 $ a2h migrate -c config.toml
-migrated 2 tables, 8 rows (load_mode=insert)
+migrated 2 tables, 8 rows (load_mode=copy)
   DEPARTMENTS -> 3
   EMPLOYEES -> 5
 ```
 
-`prefer_copy = true` is harmless — the probe overrides it where COPY is absent.
-Parallel + resumable load still works; chunks are loaded via INSERT and remain
-idempotent (range-delete + load in one transaction).
+If connecting to a historical pre-5.0 Nano without `COPY`, `prefer_copy` still
+degrades cleanly to batched `INSERT`.
 
 ## Step by step
 
@@ -63,16 +70,17 @@ export HELIOS_PW='heliosdb'
 
 # 1. Configure + smoke-test.
 a2h wizard
-#   target_edition  nano
-#   copy_from_stdin False          <- expected on Nano
-#   null_empty_fidelity True OK
+#   target_edition       nano
+#   copy_from_stdin      True OK
+#   copy_binary          True
+#   null_empty_fidelity  True OK
 
 # 2. Inventory + type mapping (read-only).
 a2h assess -c config.toml
 
-# 3. Schema + data (INSERT-based).
+# 3. Schema + data (COPY + bulk_load_mode).
 a2h migrate -c config.toml
-#   migrated 2 tables, 8 rows (load_mode=insert)
+#   migrated 2 tables, 8 rows (load_mode=copy)
 
 # 4. Validate.
 a2h test       -c config.toml
@@ -86,7 +94,7 @@ a2h resume -c config.toml
 
 ## Type mapping
 
-Standard Oracle → HeliosDB mapping (full table in the
+Standard Oracle → HeliosDB-Nano mapping (full table in the
 [type-mapping reference](../reference/type-mapping.md)):
 
 | Oracle | HeliosDB-Nano |
@@ -99,27 +107,23 @@ Standard Oracle → HeliosDB mapping (full table in the
 | `CLOB` | `TEXT` |
 | `BLOB` / `RAW` | `BYTEA` |
 
-All columns round-trip on a current Nano build (`NUMBER → numeric`, `VARCHAR2`,
-`DATE`, `CLOB`, NULLs, BLOB, and `'' ≠ NULL` fidelity all verified).
+All columns round-trip on Nano `v5.0.1` (`NUMBER → numeric`, `VARCHAR2`, `DATE`,
+`CLOB`, NULLs vs `''`, and `BLOB` with embedded NUL bytes).
 
 ## Edition-specific behaviors
 
-A couple of Nano behaviors are worth knowing. On a current build the full
-migrate/validate workflow is green; see
-[HeliosDB compatibility](../heliosdb-compatibility.md).
-
 | Behavior | How a2h handles it |
 |---|---|
-| No COPY (Apache edition) | Load uses the batched INSERT path automatically. |
-| `bytea` returned as a hex string (`'\x…'`) | Nano returns `bytea` as the PG hex *string* rather than decoded bytes; a2h's `test-data` normalizes it to the same hash, so validation passes. |
-| Sequences | `CREATE SEQUENCE … INCREMENT BY` may warn and skip on some builds; the table data still migrates. |
+| Binary `COPY` + `bulk_load_mode` | `PsycopgDriver` verifies column OIDs via `LIMIT 0` before calling `WITH (FORMAT binary)` + `set_types(oids)` and runs `SET bulk_load_mode = true` outside the chunk transaction. |
+| Batched CDC DML | When `batch_upsert = true`, `upsert` and `delete_keys` batch up to 250 rows/statement instead of 1 row per round-trip. |
+| TTL Database Branches | Nano `5.0.1` exposes `CREATE DATABASE BRANCH ... WITH (expires_in = ...)` for copy-on-write migration rehearsals. |
 
 ## CDC support
 
-**Validated on Nano ≥ 3.58.5.** The standard `extract`/`replicat`/`extracts` cycle
-applies. Against an **older Nano**, a2h refuses CDC apply at runtime with a clear
-error (rather than a cryptic mid-apply failure) — upgrade Nano, or keep the target
-current with an idempotent re-run of `a2h migrate` (or `a2h resume`). See
+**Validated on Nano `>= 3.58.5` (recommended `v5.0.1`).** The standard
+`extract`/`replicat`/`extracts` cycle applies, using batched multi-row
+`INSERT ... ON CONFLICT DO UPDATE` on `v5.0.1`. Against an older Nano below
+`3.58.5`, a2h refuses CDC apply at runtime with a clear error. See
 [docs/cdc.md](../cdc.md).
 
 ## See also

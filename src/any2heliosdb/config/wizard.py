@@ -41,6 +41,8 @@ def smoke_test(cfg: ProjectConfig) -> Dict[str, object]:
         report["target_banner"] = banner
         report["target_edition"] = caps.edition.value
         report["copy_from_stdin"] = caps.copy_from_stdin
+        report["copy_binary"] = getattr(caps, "copy_binary", False)
+        report["batch_upsert"] = getattr(caps, "batch_upsert", False)
         report["enforces_check"] = caps.enforces_check
         report["enforces_fk"] = caps.enforces_fk
         # NULL vs empty-string fidelity round-trip
@@ -65,13 +67,24 @@ def smoke_test(cfg: ProjectConfig) -> Dict[str, object]:
 
 def _prompt_source() -> SourceConfig:
     console.print("[bold]Source database[/bold]")
-    dialect = SourceDialect(Prompt.ask("dialect", choices=[d.value for d in
-                            (SourceDialect.ORACLE, SourceDialect.MYSQL, SourceDialect.MSSQL)],
-                            default="oracle"))
+    dialect = SourceDialect(Prompt.ask("dialect", choices=[d.value for d in (
+        SourceDialect.ORACLE,
+        SourceDialect.MYSQL,
+        SourceDialect.POSTGRESQL,
+        SourceDialect.MSSQL,
+    )], default="oracle"))
     host = Prompt.ask("host", default="127.0.0.1")
-    default_port = 1521 if dialect is SourceDialect.ORACLE else (3306 if dialect is SourceDialect.MYSQL else 1433)
-    port = IntPrompt.ask("port", default=default_port)
-    user = Prompt.ask("user")
+    default_ports = {
+        SourceDialect.ORACLE: 1521,
+        SourceDialect.MYSQL: 3306,
+        SourceDialect.POSTGRESQL: 5432,
+        SourceDialect.MSSQL: 1433,
+    }
+    port = IntPrompt.ask("port", default=default_ports[dialect])
+    if dialect is SourceDialect.POSTGRESQL:
+        user = Prompt.ask("user", default="postgres")
+    else:
+        user = Prompt.ask("user")
     password_env = Prompt.ask("password env var (recommended; leave blank to enter literal)", default="")
     password = None
     if not password_env:
@@ -80,16 +93,31 @@ def _prompt_source() -> SourceConfig:
                       password_env=password_env or None, password=password or None)
     if dialect is SourceDialect.ORACLE:
         sc.service_name = Prompt.ask("service_name", default="XEPDB1")
+    elif dialect is SourceDialect.POSTGRESQL:
+        sc.database = Prompt.ask("database", default="postgres")
     else:
         sc.database = Prompt.ask("database")
-    sc.schema = Prompt.ask("schema to migrate (blank = the user's own)", default="") or None
+    schema_default = "public" if dialect is SourceDialect.POSTGRESQL else ""
+    sc.schema = Prompt.ask("schema to migrate (blank = the user's own)", default=schema_default) or None
     return sc
 
 
 def _prompt_target() -> TargetConfig:
-    console.print("[bold]Target[/bold] (HeliosDB Nano/Lite/Full, or a stock PostgreSQL "
-                  "server — both speak the psycopg PG-wire driver)")
-    driver = TargetDriverKind(Prompt.ask("driver", choices=["psycopg", "native"], default="psycopg"))
+    console.print("[bold]Target[/bold] (HeliosDB-Nano PG-wire or embedded .nano, "
+                  "stock PostgreSQL 14-18, or MySQL)")
+    driver = TargetDriverKind(Prompt.ask(
+        "driver", choices=["psycopg", "nano_embedded", "mysql", "native"], default="psycopg"))
+    if driver is TargetDriverKind.NANO_EMBEDDED:
+        dbname = Prompt.ask("embedded .nano directory", default="./helios.nano")
+        return TargetConfig(driver=driver, host="local", port=0, dbname=dbname, user="")
+    if driver is TargetDriverKind.MYSQL:
+        host = Prompt.ask("host", default="127.0.0.1")
+        port = IntPrompt.ask("port", default=3306)
+        dbname = Prompt.ask("database", default="mysql")
+        user = Prompt.ask("user", default="root")
+        password_env = Prompt.ask("password env var (blank for none)", default="")
+        return TargetConfig(driver=driver, host=host, port=port, dbname=dbname, user=user,
+                            password_env=password_env or None)
     host = Prompt.ask("host", default="127.0.0.1")
     port = IntPrompt.ask("port", default=5432)
     dbname = Prompt.ask("database", default="postgres")
@@ -101,7 +129,10 @@ def _prompt_target() -> TargetConfig:
 
 def run_wizard(config_path: str = "config.toml") -> None:
     console.print("[bold cyan]Any2HeliosDB setup wizard[/bold cyan]")
-    cfg = ProjectConfig(source=_prompt_source(), target=_prompt_target(), options=Options())
+    src_cfg = _prompt_source()
+    tgt_cfg = _prompt_target()
+    output_dir = Prompt.ask("output_dir", default="./migration_output")
+    cfg = ProjectConfig(source=src_cfg, target=tgt_cfg, options=Options(output_dir=output_dir))
 
     console.print("\n[bold]Running smoke test...[/bold]")
     try:
@@ -116,7 +147,10 @@ def run_wizard(config_path: str = "config.toml") -> None:
             if k in ("null_empty_fidelity", "copy_from_stdin") and v is True:
                 mark = " [green]OK[/green]"
             console.print("  {:22} {}{}".format(k, v, mark))
-        cfg.capability = {k: v for k, v in report.items() if k.startswith(("copy", "enforces", "target_edition"))}
+        cfg.capability = {
+            k: v for k, v in report.items()
+            if k.startswith(("copy", "batch_", "enforces", "target_edition"))
+        }
 
     save_config(cfg, config_path)
     console.print("\n[green]wrote {}[/green]. Next: [bold]a2h assess[/bold] then [bold]a2h migrate[/bold].".format(config_path))

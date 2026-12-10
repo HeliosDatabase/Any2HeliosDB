@@ -1,7 +1,7 @@
-"""Any2HeliosDB — migrate Oracle / MySQL / PostgreSQL / SQL Server into HeliosDB or stock PostgreSQL.
+"""Any2HeliosDB — migrate Oracle / MySQL / PostgreSQL / SQL Server into HeliosDB-Nano or stock PostgreSQL.
 
-A modern, Python successor to Ora2Pg, retargeted at HeliosDB (Lite, Full, and
-— via the portable psycopg/PG-wire path — Nano). The guiding principle is to
+A modern, Python successor to Ora2Pg, targeting HeliosDB-Nano and stock
+PostgreSQL over the portable PG-wire path. The guiding principle is to
 prefer fixing/extending the target database over carrying translation logic in
 the tool, so the fork stays thin. Every incompatibility the tool works around is
 also emitted as a structured target-gap report.
@@ -12,5 +12,5 @@ actually open connections, so the pure-logic layers stay unit-testable without
 the drivers installed.
 """
 
-__version__ = "1.4.0"
+__version__ = "1.5.0"
 __all__ = ["__version__"]

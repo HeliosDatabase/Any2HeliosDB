@@ -21,8 +21,8 @@ Two practical consequences when you're debugging:
    the minimums below.
 2. **The capability probe adapts at runtime.** The tool asks the live server what
    it accepts and only translates what *this* target can't take. So the same
-   `migrate` behaves correctly across Nano / Lite / Full and stock PostgreSQL
-   without edition flags. See
+   `migrate` behaves correctly across HeliosDB-Nano (`v5.0.1`) and stock
+   PostgreSQL (`14–18`) without edition flags. See
    [HeliosDB compatibility](heliosdb-compatibility.md) for how the probe and
    graceful degradation work.
 
@@ -82,8 +82,8 @@ loader, a chunk that fails under parallel contention is simply re-run by the
 
 The target is storing binary differently from the source. This is the canonical
 case where validation catches target divergence — confirm the target build meets
-the per-edition minimum below. **HeliosDB-Lite** stores BLOBs intact; a mismatch
-there points elsewhere (check the type override or the source value).
+the minimum version below, or set `copy_format = "text"` under `[options]` if an
+exotic wire type needs text-mode escaping.
 
 ### `CREATE SEQUENCE … INCREMENT BY` warning
 
@@ -94,12 +94,10 @@ stock PostgreSQL (which creates them natively).
 
 ### CDC `replicat` fails or is skipped
 
-CDC apply is edition-specific:
+CDC apply requires a target with working `ON CONFLICT` support:
 
-- **Full**: validated.
-- **Lite**: validated on a current build.
-- **Nano**: validated on **Nano ≥ 3.58.5**; the tool refuses CDC apply against an
-  older Nano with a clear error rather than a mid-apply failure.
+- **HeliosDB-Nano**: validated on **Nano `>= 3.58.5`** (recommended `v5.0.1` with batched multi-row `ON CONFLICT`); the tool refuses CDC apply against an older Nano with a clear error rather than a mid-apply failure.
+- **Stock PostgreSQL (14–18)**: validated end-to-end.
 
 ### `native` driver: `DPY-3010` / TNS handshake rejected
 
@@ -108,24 +106,19 @@ Oracle-listener TNS-version handshake — `oracledb` thin mode rejects a `VSNNUM
 below its minimum. Use `driver = "psycopg"` (the validated default) for
 production work.
 
-## Minimum HeliosDB build by edition
+## Minimum target build
 
 See [HeliosDB compatibility](heliosdb-compatibility.md) for the full table and the
 capability-probe behavior. In short:
 
-| Edition | Minimum | Bulk load | CDC apply |
+| Target | Minimum (Recommended) | Bulk load | CDC apply |
 |---|---|---|---|
-| **HeliosDB-Nano** | 3.58.5 | INSERT (no COPY) | ✅ (≥ 3.58.5) |
-| **HeliosDB-Lite** | 2.0 | COPY | ✅ |
-| **HeliosDB-Full** | current `main` build | COPY | ✅ |
-| **Stock PostgreSQL** | 14+ | COPY | ✅ |
+| **HeliosDB-Nano** | 3.58.5 (**`v5.0.1`** recommended) | Text & Binary `COPY` + `bulk_load_mode` (`v5.0.1`) | ✅ (`>= 3.58.5`) |
+| **Stock PostgreSQL** | 14+ (16–18 validated) | Text & Binary `COPY` | ✅ |
 
-On a build older than the minimum, a2h still degrades gracefully via the
-capability probe (INSERT instead of COPY, a serial-retry pass instead of parallel
-transactions, a warning instead of native `CREATE SEQUENCE`) and reports any
-work-around it had to apply. **Nano** returns `bytea` as a PG hex string
-(`'\x…'`); a2h's `test-data` normalizes it, so validation passes. **Lite** stores
-BLOBs intact.
+On older Nano builds, a2h still degrades gracefully via the capability probe
+(text COPY or batched INSERT, serial chunks below `3.60.7`, single-row CDC below
+`5.0.1`) and reports any work-around applied.
 
 ## Still stuck?
 

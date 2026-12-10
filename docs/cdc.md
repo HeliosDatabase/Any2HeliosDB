@@ -6,11 +6,11 @@ v1 capture is Oracle **SCN-watermark**; the trail and replicat are
 source-agnostic, so log-based sources and HeliosDB-as-source drop in later without
 changing the apply side.
 
-> **Edition support.** CDC apply (`replicat`) is **validated on HeliosDB-Full and
-> HeliosDB-Lite**, and on **HeliosDB-Nano ≥ 3.58.5** (the tool refuses CDC apply
-> against an older Nano with a clear error). Against any target, the resumable
-> [migrate + resume](reference/cli.md#a2h-resume) path is also available for
-> idempotent refreshes. See [HeliosDB compatibility](heliosdb-compatibility.md).
+> **Target support.** CDC apply (`replicat`) is validated on **Stock PostgreSQL
+> (14–18)** and **HeliosDB-Nano (`>= 3.58.5`, recommended `v5.0.1`)** (with
+> batched multi-row `ON CONFLICT` on `5.0.1+`; older Nano builds are refused
+> cleanly). Against any target, the resumable [migrate + resume](reference/cli.md#a2h-resume)
+> path is also available. See [Target compatibility](heliosdb-compatibility.md).
 
 ## The model
 
@@ -249,8 +249,7 @@ Each unit that flows source → trail → sink is a `ChangeRecord`
   LogMiner / supplemental-logging access.
 - **Block-granular ORA_ROWSCN** may over-capture (benign — apply is idempotent).
 - **Primary key required** per table; PK-less tables are skipped.
-- **Edition support** — apply is validated on Full and Lite, and on Nano ≥ 3.58.5
-  (see the note above).
+- **Target support** — apply is validated on Stock PostgreSQL and HeliosDB-Nano (`>= 3.58.5`, recommended `v5.0.1`).
 
 ## Log-based capture — MySQL binlog (implemented)
 
@@ -514,7 +513,7 @@ or drop/disable the FK for the window (the `--no-fk` load posture) and re-valida
 afterwards. Cross-transaction FK dependencies the **source itself split across
 commits** are ordered by commit order, never reassembled — order your source
 transactions so each commit leaves referential integrity intact. Targets that do not
-enforce FKs (e.g. HeliosDB-Lite in parse-only mode) are unaffected either way.
+enforce FKs immediately are unaffected either way.
 
 ## Operational hardening (tier 2)
 

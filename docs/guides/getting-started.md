@@ -1,11 +1,11 @@
 # Getting started
 
-This walks you from a clean machine to a validated Oracle → HeliosDB migration and
-a first CDC cycle, with real command transcripts. For per-edition specifics, jump
-to the migration guide for your target:
-[Lite](../migration/oracle-to-heliosdb-lite.md) ·
-[Full](../migration/oracle-to-heliosdb-full.md) ·
-[Nano](../migration/oracle-to-heliosdb-nano.md).
+This walks you from a clean machine to a validated Oracle → HeliosDB-Nano (or
+stock PostgreSQL) migration and a first CDC cycle. See the target guides for
+specifics:
+[Oracle → HeliosDB-Nano](../migration/oracle-to-heliosdb-nano.md) ·
+[→ PostgreSQL](../migration/to-postgresql.md) ·
+[MySQL & SQL Server](../migration/mysql-and-mssql.md).
 
 ## Prerequisites
 
@@ -13,9 +13,9 @@ to the migration guide for your target:
 - **An Oracle source** you can read (the `oracledb` thin driver needs no Oracle
   client install). You need a user that can read the `ALL_*` data-dictionary views
   for the schema you're migrating, plus `SELECT` on its tables.
-- **A running HeliosDB target** (Nano, Lite, or Full) reachable over the
-  PostgreSQL wire protocol — see the [compatibility matrix](../../README.md#compatibility-matrix)
-  for the minimum build per edition.
+- **A running HeliosDB-Nano (`v5.0.1`) or Stock PostgreSQL (14–18)** target
+  reachable over the PostgreSQL wire protocol (or an embedded `.nano` directory
+  with `nano_embedded`) — see the [compatibility matrix](../../README.md#source-dialect--runnable-target-matrix).
 - For CDC capture, ideally `SELECT` on a flashback function (`dbms_flashback` or
   `timestamp_to_scn`) so the watermark advances; without it the engine falls back
   to a full re-capture each cycle (still correct — apply is idempotent).
@@ -72,27 +72,30 @@ for both ends, runs a **smoke test**, and writes `config.toml`.
 $ a2h wizard
 Any2HeliosDB setup wizard
 Source database
-  dialect [oracle/mysql/mssql] (oracle): oracle
+  dialect [oracle/mysql/postgresql/mssql] (oracle): oracle
   host (127.0.0.1): 127.0.0.1
   port (1521): 1521
   user: hr
   password env var (recommended; leave blank to enter literal): ORACLE_PW
   service_name (XEPDB1): XEPDB1
   schema to migrate (blank = the user's own):
-HeliosDB target
-  driver [psycopg/native] (psycopg): psycopg
+Target (HeliosDB-Nano PG-wire or embedded .nano, stock PostgreSQL 14-18, or MySQL)
+  driver [psycopg/nano_embedded/mysql/native] (psycopg): psycopg
   host (127.0.0.1): 127.0.0.1
   port (5432): 5432
   database (postgres): postgres
   user (postgres): postgres
   password env var (blank for trust): HELIOS_PW
+  output_dir (./migration_output): ./migration_output
 
 Running smoke test...
   source_version         21.0.0.0.0
   source_schema          HR
-  target_banner          PostgreSQL 17.0 (HeliosDB-Lite 2.0) on ...
-  target_edition         lite
+  target_banner          16.0 (HeliosDB Nano 5.0.1)
+  target_edition         nano
   copy_from_stdin        True OK
+  copy_binary            True
+  batch_upsert           True
   enforces_check         True
   enforces_fk            True
   null_empty_fidelity    True OK
@@ -135,8 +138,9 @@ migrated 2 tables, 8 rows (load_mode=copy)
 foreign keys are added **after** data), then loads data using the **resumable,
 parallel** engine: each table is split into PK-range chunks, chunks load
 concurrently, and each chunk is idempotent (range-delete + load in one
-transaction). `load_mode` is `copy` when the probe allowed COPY, else `insert`
-(e.g. on Nano).
+transaction). `load_mode` is `copy` when the probe detects `copy_from_stdin`
+(automatic text + OID-verified binary `COPY` on Nano `v5.0.1` and stock PG), else
+`insert` on targets without COPY.
 
 The run is tracked in a SQLite manifest at `<output_dir>/manifest.db`
 (default `./migration_output/manifest.db`).
@@ -212,11 +216,11 @@ $ a2h extracts -c config.toml
   cdc1             schema=HR tables=2 watermark=2547990 cursor=10 state=applying
 ```
 
-> CDC apply (`replicat`) is **validated on HeliosDB-Full and HeliosDB-Lite**, and
-> on **HeliosDB-Nano ≥ 3.58.5** (older Nano builds are refused with a clear
-> error). MySQL binlog and PostgreSQL logical decoding are also supported as
-> log-based sources. See [docs/cdc.md](../cdc.md), the
-> [operations runbook](cdc-operations.md), and your migration guide.
+> CDC apply (`replicat`) is **validated on Stock PostgreSQL and HeliosDB-Nano
+> (`>= 3.58.5`, recommended `v5.0.1`)** (older Nano builds are refused with a
+> clear error). MySQL binlog and PostgreSQL logical decoding are also supported as
+> log-based sources. See [docs/cdc.md](../cdc.md) and the
+> [operations runbook](cdc-operations.md).
 
 ## `config.toml` reference
 
@@ -225,18 +229,18 @@ The wizard writes this; you can also edit it by hand. Full details and tuning in
 
 ```toml
 [source]
-dialect = "oracle"           # oracle | mysql | mssql
+dialect = "oracle"           # oracle | mysql | postgresql | mssql
 host = "127.0.0.1"
 port = 1521
 service_name = "XEPDB1"      # Oracle: service name (or use `sid`)
 # sid = "XE"                  # Oracle: alternative to service_name
-# database = "appdb"          # MySQL/MSSQL instead of service_name/sid
+# database = "appdb"          # MySQL/PG/MSSQL instead of service_name/sid
 user = "hr"
 password_env = "ORACLE_PW"   # name of the env var holding the password
 schema = "HR"                # blank = the connecting user's own schema
 
 [target]
-driver = "psycopg"           # psycopg (default, every edition) | native (Oracle-wire, experimental)
+driver = "psycopg"           # psycopg (default) | nano_embedded | mysql | native
 host = "127.0.0.1"
 port = 5432
 dbname = "postgres"
@@ -249,6 +253,8 @@ output_dir = "./migration_output"   # holds manifest.db and the CDC trail
 batch_size = 1000                    # source fetch arraysize / INSERT batch
 parallelism = 4                      # parallel load workers (chunks)
 prefer_copy = true                   # use COPY when the target supports it
+copy_format = "auto"                 # auto (binary when OID-safe) | binary | text
+bulk_load_gucs = true                # Nano: SET bulk_load_mode + fk_validation during bulk load
 preserve_case = false                # false = lowercase identifiers (recommended)
 drop_existing = true                 # DROP target tables before re-creating
 
@@ -259,9 +265,9 @@ drop_existing = true                 # DROP target tables before re-creating
 # "hr.emp.salary" = "numeric(12,2)"
 ```
 
-This is the starter set. Additional keys the wizard does not prompt for exist and
+This is the starter set. Additional keys exist and
 are documented in full in [configuration](configuration.md): a `mysql`
-migrate-back [`[target].driver`](configuration.md#driver-selection),
+migrate-back or `nano_embedded` [`[target].driver`](configuration.md#driver-selection),
 [`manifest_backend = "nano"`](configuration.md#options) for the embedded-Nano
 resume ledger, the Oracle thick-mode options (`thick` / `client_dir` / `sysdba`)
 for Native-Network-Encryption servers, and a whole
@@ -272,9 +278,10 @@ CDC pipeline. Prefer editing those there rather than duplicating this block.
 
 - **[Configuration](configuration.md)** — every field, env-var passwords, driver
   selection, and tuning.
-- **Your migration guide** — [Lite](../migration/oracle-to-heliosdb-lite.md),
-  [Full](../migration/oracle-to-heliosdb-full.md),
-  [Nano](../migration/oracle-to-heliosdb-nano.md).
+- **Target guides** —
+  [Oracle → HeliosDB-Nano](../migration/oracle-to-heliosdb-nano.md) ·
+  [→ PostgreSQL](../migration/to-postgresql.md) ·
+  [MySQL & SQL Server](../migration/mysql-and-mssql.md).
 - **[CLI reference](../reference/cli.md)** — every command and option.
 - **[MCP server](../mcp.md)** — expose the whole toolkit as MCP tools
   (`a2h mcp serve`, Bearer auth + RBAC) so an AI agent can drive a migration

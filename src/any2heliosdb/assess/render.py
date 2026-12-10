@@ -41,6 +41,7 @@ def render_text(report: AssessmentReport) -> str:
     lines.append("Source dialect : {}".format(report.source_dialect))
     lines.append("Target edition : {}".format(getattr(report.edition, "value", report.edition)))
     lines.append("Schema         : {}".format(report.inventory.get("schema", "")))
+    lines.append("Readiness      : {}%".format(report.readiness_pct))
     lines.append("")
     lines.append("Object inventory")
     lines.append("-" * 60)
@@ -72,6 +73,16 @@ def render_text(report: AssessmentReport) -> str:
                     col.get("target_sql", ""),
                 )
             )
+    if report.routine_costs:
+        lines.append("")
+        lines.append("Routine effort ({})".format(len(report.routine_costs)))
+        lines.append("-" * 60)
+        for rc in report.routine_costs:
+            lines.append(
+                "  {:<24} {:<10} units={}  person_days={}".format(
+                    rc.get("name", ""), rc.get("kind", ""), rc.get("units", 0), rc.get("person_days", 0.0)
+                )
+            )
     lines.append("")
     lines.append("Estimated migration cost: {} person-days".format(report.cost_person_days))
     if report.gaps:
@@ -88,23 +99,66 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<title>HeliosDB Migration Assessment - {{ schema }}</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Any2HeliosDB Migration Scorecard - {{ schema }}</title>
 <style>
-  body { font-family: -apple-system, Segoe UI, Roboto, sans-serif; margin: 2rem; }
-  h1 { font-size: 1.5rem; }
-  table { border-collapse: collapse; margin-bottom: 1.5rem; }
-  th, td { border: 1px solid #ccc; padding: 4px 10px; text-align: left; }
-  th { background: #f4f4f4; }
-  .meta td:first-child { font-weight: bold; }
-  caption { font-weight: bold; text-align: left; margin-bottom: 4px; }
+  :root {
+    --bg: #f8fafc; --card: #ffffff; --ink: #0f172a; --muted: #475569;
+    --border: #e2e8f0; --accent: #0f766e; --accent-soft: #ccfbf1;
+    --warn: #b45309; --warn-soft: #fef3c7;
+  }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    background: var(--bg); color: var(--ink); margin: 0; padding: 2rem; line-height: 1.5;
+  }
+  .wrap { max-width: 1100px; margin: 0 auto; }
+  h1 { font-size: 1.6rem; margin: 0 0 0.25rem; }
+  .subtitle { color: var(--muted); margin: 0 0 1.5rem; font-size: 0.95rem; }
+  .kpis {
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+    gap: 1rem; margin-bottom: 1.75rem;
+  }
+  .kpi {
+    background: var(--card); border: 1px solid var(--border); border-radius: 8px;
+    padding: 1rem 1.1rem;
+  }
+  .kpi-label { font-size: 0.78rem; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); }
+  .kpi-val { font-size: 1.55rem; font-weight: 700; margin-top: 0.2rem; color: var(--accent); }
+  table {
+    width: 100%; border-collapse: collapse; margin-bottom: 1.5rem;
+    background: var(--card); border: 1px solid var(--border); border-radius: 6px;
+  }
+  th, td { border-bottom: 1px solid var(--border); padding: 8px 12px; text-align: left; font-size: 0.9rem; }
+  th { background: #f1f5f9; font-weight: 600; color: var(--ink); }
+  tr:last-child td { border-bottom: none; }
+  .meta td:first-child { font-weight: 600; width: 220px; color: var(--muted); }
+  caption { font-weight: 700; text-align: left; margin-bottom: 0.5rem; font-size: 1rem; }
+  code { background: #f1f5f9; padding: 1px 5px; border-radius: 4px; font-size: 0.85rem; }
+  .badge {
+    display: inline-block; padding: 2px 8px; border-radius: 999px;
+    font-size: 0.78rem; font-weight: 600; background: var(--accent-soft); color: var(--accent);
+  }
+  .badge-warn { background: var(--warn-soft); color: var(--warn); }
 </style>
 </head>
 <body>
-<h1>HeliosDB Migration Assessment</h1>
+<div class="wrap">
+<h1>Any2HeliosDB Migration Scorecard</h1>
+<p class="subtitle">Schema <code>{{ schema or "(default)" }}</code> · Source <strong>{{ source_dialect }}</strong> · Target <strong>{{ edition }}</strong></p>
+
+<div class="kpis">
+  <div class="kpi"><div class="kpi-label">Automated Readiness</div><div class="kpi-val">{{ readiness_pct }}%</div></div>
+  <div class="kpi"><div class="kpi-label">Estimated Effort</div><div class="kpi-val">{{ cost_person_days }}d</div></div>
+  <div class="kpi"><div class="kpi-label">Tables / Columns</div><div class="kpi-val">{{ counts.get("tables", 0) }} / {{ counts.get("columns", 0) }}</div></div>
+  <div class="kpi"><div class="kpi-label">Review Gaps</div><div class="kpi-val">{{ gaps|length }}</div></div>
+</div>
+
 <table class="meta">
+  <caption>Run Summary</caption>
   <tr><td>Source dialect</td><td>{{ source_dialect }}</td></tr>
   <tr><td>Target edition</td><td>{{ edition }}</td></tr>
   <tr><td>Schema</td><td>{{ schema }}</td></tr>
+  <tr><td>Automated readiness</td><td>{{ readiness_pct }}%</td></tr>
   <tr><td>Estimated cost</td><td>{{ cost_person_days }} person-days</td></tr>
 </table>
 
@@ -116,15 +170,30 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
   {% endfor %}
 </table>
 
+{% if routine_costs %}
+<table>
+  <caption>Procedural Effort Breakdown ({{ routine_costs|length }})</caption>
+  <tr><th>Routine</th><th>Kind</th><th>Complexity units</th><th>Estimated person-days</th></tr>
+  {% for rc in routine_costs %}
+  <tr>
+    <td>{{ rc.name }}</td>
+    <td>{{ rc.kind }}</td>
+    <td>{{ rc.units }}</td>
+    <td>{{ rc.person_days }}</td>
+  </tr>
+  {% endfor %}
+</table>
+{% endif %}
+
 {% for table in tables %}
 <table>
   <caption>{{ table.name }} ({{ table.column_count }} columns)</caption>
   <tr><th>Column</th><th>Source type</th><th>Target SQL</th><th>Nullable</th></tr>
   {% for col in table.columns %}
   <tr>
-    <td>{{ col.name }}</td>
+    <td><code>{{ col.name }}</code></td>
     <td>{{ col.source_type }}</td>
-    <td>{{ col.target_sql }}</td>
+    <td><code>{{ col.target_sql }}</code></td>
     <td>{{ col.nullable }}</td>
   </tr>
   {% endfor %}
@@ -133,20 +202,26 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
 
 {% if gaps %}
 <table>
-  <caption>Gaps ({{ gaps|length }})</caption>
-  <tr><th>Detail</th></tr>
+  <caption>Gaps &amp; Manual Review Items ({{ gaps|length }})</caption>
+  <tr><th>Object</th><th>Severity</th><th>Feature</th><th>Recommendation</th></tr>
   {% for gap in gaps %}
-  <tr><td>{{ gap }}</td></tr>
+  <tr>
+    <td>{{ gap.get("object_ref", "-") }}</td>
+    <td><span class="badge badge-warn">{{ gap.get("severity", "info") }}</span></td>
+    <td>{{ gap.get("feature", gap.get("detail", gap)) }}</td>
+    <td>{{ gap.get("recommendation", "") }}</td>
+  </tr>
   {% endfor %}
 </table>
 {% endif %}
+</div>
 </body>
 </html>
 """
 
 
 def render_html(report: AssessmentReport) -> str:
-    """Render the report as a standalone HTML page via Jinja2."""
+    """Render the report as a standalone HTML scorecard via Jinja2."""
     env = Environment(autoescape=True)
     template = env.from_string(_HTML_TEMPLATE)
     inventory = report.inventory
@@ -154,8 +229,10 @@ def render_html(report: AssessmentReport) -> str:
         source_dialect=report.source_dialect,
         edition=getattr(report.edition, "value", report.edition),
         schema=inventory.get("schema", ""),
+        readiness_pct=report.readiness_pct,
         cost_person_days=report.cost_person_days,
         counts=inventory.get("counts", {}),
         tables=inventory.get("tables", []),
+        routine_costs=report.routine_costs,
         gaps=report.gaps,
     )

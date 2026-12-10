@@ -24,22 +24,22 @@ fixture.
 
 **Contents**
 
-- [Scenario 1 — Oracle → HeliosDB-Full](#scenario-1)
-- [Scenario 2 — MySQL → HeliosDB-Lite](#scenario-2)
-- [Scenario 3 — HeliosDB → MySQL (migrate-back)](#scenario-3)
-- [Scenario 4 — SQL Server → HeliosDB](#scenario-4)
+- [Scenario 1 — Oracle → HeliosDB-Nano (`v5.0.1`)](#scenario-1)
+- [Scenario 2 — MySQL → Stock PostgreSQL](#scenario-2)
+- [Scenario 3 — HeliosDB-Nano / PostgreSQL → MySQL (migrate-back)](#scenario-3)
+- [Scenario 4 — SQL Server → HeliosDB-Nano / PostgreSQL](#scenario-4)
 - [Scenario 5 — CDC: Oracle SCN-watermark & MySQL binlog](#scenario-5)
 - [Scenario 6 — Interrupted load → status → resume](#scenario-6)
 - [Scenario 7 — `[data_type]` / `[modify_type]` overrides](#scenario-7)
 
 ---
 
-## Scenario 1 — Oracle → HeliosDB-Full {#scenario-1}
+## Scenario 1 — Oracle → HeliosDB-Nano (`v5.0.1`) {#scenario-1}
 
-The canonical path: `wizard → assess → migrate → test-count → test-data`. Full is
-the most capable edition (COPY, concurrent transactions, CDC), so this is the
-smoothest target. See also the
-[Oracle → Full migration guide](../migration/oracle-to-heliosdb-full.md).
+The canonical path: `wizard → assess → migrate → test-count → test-data`.
+HeliosDB-Nano `v5.0.1` supports text & binary `COPY`, concurrent writes, and
+`ON CONFLICT` batch CDC apply. See also the
+[Oracle → HeliosDB-Nano migration guide](../migration/oracle-to-heliosdb-nano.md).
 
 **Install + passwords.**
 
@@ -56,27 +56,30 @@ a2h doctor                          # confirm psycopg + oracledb are 'available'
 $ a2h wizard
 Any2HeliosDB setup wizard
 Source database
-  dialect [oracle/mysql/mssql] (oracle): oracle
+  dialect [oracle/mysql/postgresql/mssql] (oracle): oracle
   host (127.0.0.1): db.internal
   port (1521): 1521
   user: hr
   password env var (recommended; leave blank to enter literal): ORACLE_PW
   service_name (XEPDB1): XEPDB1
   schema to migrate (blank = the user's own): HR
-HeliosDB target
-  driver [psycopg/native] (psycopg): psycopg
+Target (HeliosDB-Nano PG-wire or embedded .nano, stock PostgreSQL 14-18, or MySQL)
+  driver [psycopg/nano_embedded/mysql/native] (psycopg): psycopg
   host (127.0.0.1): 127.0.0.1
   port (5432): 5432
   database (postgres): postgres
   user (postgres): postgres
   password env var (blank for trust): HELIOS_PW
+  output_dir (./migration_output): ./migration_output
 
 Running smoke test...
   source_version         21.0.0.0.0
   source_schema          HR
-  target_banner          PostgreSQL 14.0 (HeliosDB) on ...
-  target_edition         full
+  target_banner          16.0 (HeliosDB Nano 5.0.1)
+  target_edition         nano
   copy_from_stdin        True OK
+  copy_binary            True
+  batch_upsert           True
   enforces_check         True
   enforces_fk            True
   null_empty_fidelity    True OK
@@ -107,7 +110,7 @@ password_env = "HELIOS_PW"
 [options]
 output_dir = "./migration_output"
 batch_size = 1000
-parallelism = 8                # Full handles concurrent transactions well
+parallelism = 4
 prefer_copy = true
 preserve_case = false
 drop_existing = true
@@ -144,7 +147,7 @@ Estimated migration cost: 0.0 person-days
 ============================================================
 ```
 
-**3. Migrate** (schema + parallel, resumable data load; COPY on Full):
+**3. Migrate** (schema + parallel, resumable data load; streaming COPY):
 
 ```
 $ a2h migrate -c config.toml
@@ -173,11 +176,11 @@ and the `NUMBER(10,2)` salary match exactly).
 
 ---
 
-## Scenario 2 — MySQL → HeliosDB-Lite {#scenario-2}
+## Scenario 2 — MySQL → Stock PostgreSQL / HeliosDB-Nano {#scenario-2}
 
 MySQL is a first-class source; the adapter reads `information_schema` into the
-same IR as Oracle, so the whole pipeline works unchanged. Lite is validated
-end-to-end via the `psycopg` driver. The one MySQL-specific mapping to know:
+same IR as Oracle, so the whole pipeline works unchanged against both
+HeliosDB-Nano and stock PostgreSQL via `psycopg`. The one MySQL-specific mapping to know:
 **`TINYINT(1)` → `BOOLEAN`** (the MySQL boolean convention), and unlike Oracle,
 MySQL keeps `''` distinct from `NULL` — `test-data` normalizes both so checksums
 still agree.
@@ -239,21 +242,19 @@ $ a2h assess -c config.toml | grep -i active
       ACTIVE                   tinyint(1) -> boolean
 ```
 
-> **Lite notes.** Lite rejects concurrent transactions today, so the loader runs a
-> serial-retry mop-up pass — the load converges with no duplicates. On a current
-> Lite build, migrate, validate, **and CDC apply** are all green. See the
-> [Oracle → Lite guide](../migration/oracle-to-heliosdb-lite.md) (the
-> Lite-specific behavior is identical for a MySQL source).
+> **Concurrently chunked loads.** On Stock PostgreSQL 14–18 and HeliosDB-Nano
+> `>= 3.60.7` / `v5.0.1`, `parallelism = 4` loads chunks concurrently and keeps
+> the resume ledger consistent in `<output_dir>/manifest.db`.
 
 ---
 
-## Scenario 3 — HeliosDB → MySQL (migrate-back) {#scenario-3}
+## Scenario 3 — HeliosDB-Nano / PostgreSQL → MySQL (migrate-back) {#scenario-3}
 
 The engine runs **any-to-any**: a PostgreSQL-wire **source** adapter reads a
-HeliosDB (or stock PostgreSQL) server *out*, and the **MySQL target** driver
+HeliosDB-Nano (or stock PostgreSQL) server *out*, and the **MySQL target** driver
 writes to a MySQL 8 server — data flows **back out of HeliosDB** (the
-GoldenGate-reverse direction). This is **not offered by the wizard** — hand-write
-the config with `dialect = "postgresql"` and `driver = "mysql"`.
+GoldenGate-reverse direction). `a2h wizard` offers `dialect = "postgresql"` and
+`driver = "mysql"`, or you can hand-write `config.toml`:
 
 ```bash
 pip install -e ".[mysql]"           # PyMySQL for the MySQL target; psycopg is core
@@ -388,17 +389,16 @@ reachable without provisioning a CA on the migration host. CDC for SQL Server
 ## Scenario 5 — CDC: Oracle SCN-watermark & MySQL binlog {#scenario-5}
 
 After an initial `migrate`, keep the target current with the **Extract → trail →
-Replicat** cycle. Apply (`replicat`) is **validated on Full and Lite**, and on
-**Nano ≥ 3.58.5** (older Nano is refused at runtime with a clear error) — see the
-[CDC doc](../cdc.md). The three verbs are detailed in the
-[CLI reference](../reference/cli.md#change-data-capture).
+Replicat** cycle. Apply (`replicat`) is validated on **Stock PostgreSQL (14–18)**
+and **HeliosDB-Nano (`>= 3.58.5`, recommended `v5.0.1`)** (older Nano is refused
+at runtime with a clear error) — see the [CDC doc](../cdc.md). The three verbs
+are detailed in the [CLI reference](../reference/cli.md#change-data-capture).
 
 ### 5a. Oracle SCN-watermark with delete reconciliation
 
 v1 Oracle capture re-reads changed rows via `ORA_ROWSCN`; a watermark scan can't
 *see* deleted rows, so `replicat` reconciles deletes with a source/target key-set
-diff (**on by default**). Use it against an Oracle source + HeliosDB-Full target
-(reuse Scenario 1's `config.toml`):
+diff (**on by default**). Reuse Scenario 1's `config.toml`:
 
 ```
 # First cycle: a full snapshot becomes upsert records in the trail.
@@ -446,7 +446,7 @@ On the MySQL server: `log_bin=ON`, `binlog_format=ROW`, and
 **`binlog_row_metadata=FULL`** (required so binlog row events carry real column
 names; the extract sets it best-effort when anchoring, otherwise set it
 server-side), plus a user with `REPLICATION SLAVE` / `REPLICATION CLIENT`. Use
-the Scenario 2 MySQL `config.toml` (target can be Full or Lite).
+the Scenario 2 MySQL `config.toml` against HeliosDB-Nano `v5.0.1` or Stock PostgreSQL.
 
 ```
 # 1. Baseline load, then anchor the binlog position (captures nothing yet).
@@ -538,7 +538,7 @@ Ora2Pg's two type-override knobs, applied on top of the
   `table.column` without the schema), matched case-insensitively. Highest
   precedence.
 
-Add them to any config (here, Scenario 1's Oracle → Full):
+Add them to any config (here, Scenario 1's Oracle → HeliosDB-Nano):
 
 ```toml
 [data_type]
@@ -590,10 +590,9 @@ for more.
 - [CLI reference](../reference/cli.md) — every command, option, and exit code.
 - [Configuration](../guides/configuration.md) — the full `config.toml` schema.
 - [Getting started](../guides/getting-started.md) — install → first migration.
-- Per-target migration guides:
-  [Oracle → Lite](../migration/oracle-to-heliosdb-lite.md) ·
-  [→ Full](../migration/oracle-to-heliosdb-full.md) ·
-  [→ Nano](../migration/oracle-to-heliosdb-nano.md) ·
+- Target migration guides:
+  [Oracle → HeliosDB-Nano](../migration/oracle-to-heliosdb-nano.md) ·
+  [→ PostgreSQL](../migration/to-postgresql.md) ·
   [MySQL & SQL Server](../migration/mysql-and-mssql.md).
 - [CDC](../cdc.md) — the Extract → trail → Replicat model.
 - [docs/README.md](../README.md) — the documentation index.
