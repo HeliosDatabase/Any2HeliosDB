@@ -869,6 +869,10 @@ def run_replicat(cfg, name: str, reconcile_deletes: Optional[bool] = None) -> Di
             if reconcile_deletes:
                 deleted, dwarn = rep.reconcile_deletes(adapter, chunk_size=(limit or 0))
                 warnings = warnings + dwarn
+            if applied or deleted:
+                from ..proxy.client import maybe_invalidate_proxy_cache
+
+                maybe_invalidate_proxy_cache(cfg)
             return {"applied": applied, "deleted": deleted, "cursor": start,
                     "read": read_total, "warnings": warnings,
                     "dead_lettered": poisoned[0], "dead_letter_total": dead.count()}

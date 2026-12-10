@@ -20,6 +20,19 @@ from dataclasses import asdict, dataclass, field
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from ..constants import Edition
+from ..errors import ConfigError
+
+_BRANCH_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
+def validate_branch_ident(name: str) -> str:
+    """Validate a HeliosDB database branch identifier against injection/typos."""
+    cleaned = (name or "").strip()
+    if not _BRANCH_IDENT_RE.match(cleaned):
+        raise ConfigError(
+            "invalid branch name {!r} (must match ^[A-Za-z_][A-Za-z0-9_]*$)".format(name)
+        )
+    return cleaned
 
 
 @dataclass
@@ -33,6 +46,8 @@ class TargetDsn:
     password: Optional[str] = None
     sslmode: Optional[str] = None  # e.g. "require"
     connect_timeout: int = 10
+    tenant: Optional[str] = None
+    branch: Optional[str] = None
 
     def conninfo_kwargs(self) -> Dict[str, Any]:
         kw: Dict[str, Any] = {
@@ -91,6 +106,9 @@ class CapabilityMatrix:
     # Constraint enforcement (Lite historically parse-only)
     enforces_check: bool = False
     enforces_fk: bool = False
+    # HeliosProxy detection (EXPLAIN (HELIOS, FORMAT JSON) SELECT 1)
+    via_proxy: bool = False
+    proxy_sharded: bool = False
     # Fine-grained extras keyed by probe name.
     accepts: Dict[str, bool] = field(default_factory=dict)
 

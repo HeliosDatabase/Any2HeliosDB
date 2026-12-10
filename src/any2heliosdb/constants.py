@@ -15,6 +15,7 @@ class SourceDialect(str, Enum):
     MYSQL = "mysql"
     MSSQL = "mssql"
     POSTGRESQL = "postgresql"
+    SQLITE = "sqlite"
     HELIOSDB = "heliosdb"  # for reverse / HeliosDB-as-source (CDC, migrate-back)
 
 

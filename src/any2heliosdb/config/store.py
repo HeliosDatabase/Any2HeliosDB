@@ -11,7 +11,15 @@ from ..errors import ConfigError
 from ..sources.base import SourceAdapter
 from ..target.base import TargetDriver
 from ..typemap.registry import TypeRegistry
-from .model import CdcConfig, Options, ProjectConfig, SourceConfig, TargetConfig
+from .model import (
+    CdcConfig,
+    LlmConfig,
+    Options,
+    ProjectConfig,
+    ProxyConfig,
+    SourceConfig,
+    TargetConfig,
+)
 
 if sys.version_info >= (3, 11):  # pragma: no cover
     import tomllib as _toml_read
@@ -37,7 +45,7 @@ def _clean(d: Dict[str, Any]) -> Dict[str, Any]:
 def to_toml_dict(cfg: ProjectConfig) -> Dict[str, Any]:
     from dataclasses import asdict
 
-    return {
+    out: Dict[str, Any] = {
         "source": _clean(asdict(cfg.source)),
         "target": _clean(asdict(cfg.target)),
         "options": _clean(asdict(cfg.options)),
@@ -46,6 +54,13 @@ def to_toml_dict(cfg: ProjectConfig) -> Dict[str, Any]:
         "modify_type": dict(cfg.modify_type),
         "capability": _clean(dict(cfg.capability)),
     }
+    if cfg.proxy != ProxyConfig():
+        out["proxy"] = _clean(asdict(cfg.proxy))
+    if cfg.llm != LlmConfig():
+        out["llm"] = _clean(asdict(cfg.llm))
+    if cfg.mask:
+        out["mask"] = dict(cfg.mask)
+    return out
 
 
 def save_config(cfg: ProjectConfig, path: str) -> None:
@@ -106,6 +121,8 @@ def load_config(path: str) -> ProjectConfig:
         password_env=tgt.get("password_env"), password=tgt.get("password"),
         sslmode=tgt.get("sslmode"),
         connect_timeout=_positive_timeout(tgt.get("connect_timeout", 10), "[target] connect_timeout"),
+        tenant=tgt.get("tenant"),
+        branch=tgt.get("branch"),
     )
     options = Options(
         output_dir=opt.get("output_dir", "./migration_output"),
@@ -130,9 +147,36 @@ def load_config(path: str) -> ProjectConfig:
         trail_rotate_mb=int(cdc_d.get("trail_rotate_mb", 256)),
         txn_apply=str(cdc_d.get("txn_apply", "auto")),
     )
+    prx_d = d.get("proxy", {})
+    proxy = ProxyConfig(
+        admin_url=prx_d.get("admin_url"),
+        admin_token_env=prx_d.get("admin_token_env"),
+        admin_token=prx_d.get("admin_token"),
+        hold_ms=int(prx_d.get("hold_ms", 5000)),
+        max_lag_bytes=int(prx_d.get("max_lag_bytes", 0)),
+        invalidate_cache=bool(prx_d.get("invalidate_cache", False)),
+        sharded=None if "sharded" not in prx_d else bool(prx_d.get("sharded")),
+    )
+    llm_d = d.get("llm", {})
+    llm_provider = str(llm_d.get("provider", "ollama")).strip().lower()
+    if llm_provider not in ("ollama", "openai"):
+        raise ConfigError(
+            "[llm] provider must be 'ollama' or 'openai' (got {!r})".format(llm_d.get("provider"))
+        )
+    llm = LlmConfig(
+        provider=llm_provider,
+        base_url=str(llm_d.get("base_url", "http://127.0.0.1:11434")),
+        model=str(llm_d.get("model", "qwen2.5-coder:7b")),
+        api_key_env=llm_d.get("api_key_env"),
+        api_key=llm_d.get("api_key"),
+        max_attempts=max(1, int(llm_d.get("max_attempts", 3))),
+        timeout_sec=_positive_timeout(llm_d.get("timeout_sec", 60), "[llm] timeout_sec"),
+        temperature=float(llm_d.get("temperature", 0.1)),
+    )
     return ProjectConfig(
-        source=source, target=target, options=options, cdc=cdc,
+        source=source, target=target, options=options, cdc=cdc, proxy=proxy, llm=llm,
         data_type=dict(d.get("data_type", {})), modify_type=dict(d.get("modify_type", {})),
+        mask=dict(d.get("mask", {})),
         capability=dict(d.get("capability", {})),
     )
 
@@ -177,6 +221,10 @@ def build_source_adapter(cfg: ProjectConfig) -> SourceAdapter:
         from ..sources.postgres.adapter import PostgresAdapter
 
         return PostgresAdapter(cfg.source.to_dsn())
+    if dialect is SourceDialect.SQLITE:
+        from ..sources.sqlite.adapter import SQLiteAdapter
+
+        return SQLiteAdapter(cfg.source.to_dsn())
     raise ConfigError("source dialect '{}' not yet available".format(dialect.value))
 
 
@@ -188,6 +236,7 @@ def build_target_driver(cfg: ProjectConfig) -> TargetDriver:
             cfg.target.to_dsn(),
             copy_format=getattr(cfg.options, "copy_format", "auto"),
             bulk_load_gucs=getattr(cfg.options, "bulk_load_gucs", True),
+            proxy_sharded=getattr(getattr(cfg, "proxy", None), "sharded", None),
         )
     if cfg.target.driver is TargetDriverKind.NANO_EMBEDDED:
         from ..target.nano_embedded import NanoEmbeddedDriver

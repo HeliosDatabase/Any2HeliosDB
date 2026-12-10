@@ -17,7 +17,7 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 from ..constants import Edition
 from ..core.identifiers import quote_ident, quote_table
 from ..errors import TargetConnectionError
-from .base import CapabilityMatrix, TargetDriver, TargetDsn
+from .base import CapabilityMatrix, TargetDriver, TargetDsn, validate_branch_ident
 
 _I64_MIN = -(1 << 63)
 _I64_MAX = (1 << 63) - 1
@@ -201,7 +201,12 @@ class NanoEmbeddedDriver(TargetDriver):
                 self._shared = _acquire_writer(self._path)
                 self._lock = self._shared.lock
                 self._db = self._shared.db
+            if getattr(self.dsn, "branch", None):
+                branch = validate_branch_ident(self.dsn.branch or "")
+                with self._lock:
+                    self._db.execute("USE BRANCH {}".format(branch))
         except Exception as e:  # noqa: BLE001
+            self.close()
             raise TargetConnectionError(
                 "could not open embedded HeliosDB-Nano at {}: {}".format(self._path, e)
             ) from e

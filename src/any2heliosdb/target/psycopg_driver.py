@@ -6,6 +6,7 @@ for translating the source dialect before handing SQL/data to this driver.
 from __future__ import annotations
 
 import datetime as _dt
+import json
 import uuid as _uuid
 from contextlib import contextmanager
 from decimal import Decimal
@@ -15,7 +16,7 @@ from ..constants import Edition
 from ..core.identifiers import quote_ident, quote_table  # noqa: F401  (re-export)
 from ..errors import TargetConnectionError
 from ..validate.data import _pg_array_literal
-from .base import CapabilityMatrix, TargetDriver, TargetDsn
+from .base import CapabilityMatrix, TargetDriver, TargetDsn, validate_branch_ident
 from .capability import probe_capabilities as _probe_caps
 
 # PostgreSQL wire OIDs verified safe for psycopg binary COPY (WITH FORMAT binary).
@@ -139,6 +140,7 @@ class PsycopgDriver(TargetDriver):
         dsn: TargetDsn,
         copy_format: str = "auto",
         bulk_load_gucs: bool = True,
+        proxy_sharded: Optional[bool] = None,
     ) -> None:
         super().__init__(dsn)
         fmt = (copy_format or "auto").strip().lower()
@@ -146,6 +148,8 @@ class PsycopgDriver(TargetDriver):
             raise ValueError("copy_format must be 'auto', 'binary', or 'text'")
         self.copy_format = fmt
         self.bulk_load_gucs = bool(bulk_load_gucs)
+        self.proxy_sharded = proxy_sharded
+        self._proxy_copy_cache: dict[str, bool] = {}
         self._conn: Any = None
         # True between begin() and commit()/rollback(): the CDC replicat's
         # per-source-transaction atomic apply brackets several apply-seam calls in
@@ -154,6 +158,11 @@ class PsycopgDriver(TargetDriver):
         # committing ``conn.transaction()`` block (see _apply_scope). Byte-identical
         # behaviour when False — every pre-existing call site leaves it False.
         self._in_txn = False
+
+    def _is_proxy_sharded(self) -> bool:
+        if self.proxy_sharded is not None:
+            return bool(self.proxy_sharded)
+        return bool(self.capabilities.proxy_sharded)
 
     # --- lifecycle -------------------------------------------------------
     def connect(self) -> None:
@@ -167,7 +176,21 @@ class PsycopgDriver(TargetDriver):
             # (e.g. binary DATE/TIMESTAMP some HeliosDB editions can't cast). COPY
             # is the bulk fast path regardless; INSERT params then travel as text.
             self._conn.prepare_threshold = None
+            if getattr(self.dsn, "branch", None):
+                branch = validate_branch_ident(self.dsn.branch or "")
+                with self._conn.cursor() as cur:
+                    cur.execute("USE BRANCH {}".format(branch))
+            if getattr(self.dsn, "tenant", None):
+                tenant = str(self.dsn.tenant).replace("'", "''")
+                with self._conn.cursor() as cur:
+                    cur.execute("SET helios.tenant = '{}'".format(tenant))
         except Exception as e:  # noqa: BLE001
+            if self._conn is not None:
+                try:
+                    self._conn.close()
+                except Exception:  # noqa: BLE001
+                    pass
+                self._conn = None
             raise TargetConnectionError(
                 "could not connect to HeliosDB at {}:{} as {}: {}".format(
                     self.dsn.host, self.dsn.port, self.dsn.user, e
@@ -286,6 +309,7 @@ class PsycopgDriver(TargetDriver):
         if (
             not self.bulk_load_gucs
             or self.capabilities.edition is not Edition.NANO
+            or self._is_proxy_sharded()
             or self._in_txn
             or not getattr(self.conn, "autocommit", False)
         ):
@@ -339,6 +363,8 @@ class PsycopgDriver(TargetDriver):
         self, cur, qt: str, cols: str, ncols: int
     ) -> Tuple[bool, Optional[List[int]]]:
         """Choose (use_binary, oids) according to copy_format and probed capabilities."""
+        if self._is_proxy_sharded():
+            return False, None
         if self.copy_format == "text":
             return False, None
         if self.copy_format == "binary":
@@ -371,6 +397,76 @@ class PsycopgDriver(TargetDriver):
                 n += 1
         return n
 
+    def _proxy_allows_copy(self, cur, qt: str) -> bool:
+        """Check via in-proxy ``EXPLAIN (HELIOS)`` if *qt* supports COPY_SPLIT.
+
+        Under sharded HeliosProxy, ``class = "reference"`` and ``"local"`` tables
+        plan ``COPY ... FROM STDIN`` as BroadcastWrite/SingleShard instead of
+        CopySplit, so loading them with ``INSERT`` avoids a ``COMMAND_OK`` mismatch
+        and ensures HeliosProxy broadcasts every lookup row to all shards.
+        """
+        if not self._is_proxy_sharded():
+            return True
+        cached = self._proxy_copy_cache.get(qt)
+        if cached is not None:
+            return cached
+        try:
+            cur.execute("EXPLAIN (HELIOS, FORMAT JSON) COPY {} FROM STDIN".format(qt))
+            rows = cur.fetchall()
+            if rows:
+                raw = rows[0][0]
+                payload = json.loads(raw) if isinstance(raw, str) else raw
+                if isinstance(payload, list) and payload:
+                    payload = payload[0]
+                if isinstance(payload, dict):
+                    sh = payload.get("sharding")
+                    if isinstance(sh, dict):
+                        allowed = str(sh.get("reason") or "") == "copy_split"
+                        self._proxy_copy_cache[qt] = allowed
+                        return allowed
+        except Exception:  # noqa: BLE001
+            pass
+        return True
+
+    @staticmethod
+    def _exec_literal_inserts(
+        cur,
+        target_table: str,
+        columns: Sequence[str],
+        rows: Sequence[Sequence[object]],
+        *,
+        on_conflict_do_nothing: bool = False,
+    ) -> int:
+        """Render INSERTs as inline literal SQL (no bind params).
+
+        Used on sharded HeliosProxy connections for reference/local broadcast
+        tables so each pooled shard executes a self-contained SQL statement
+        without relying on connection-local unnamed prepared statements.
+        """
+        from psycopg import sql
+
+        if not rows:
+            return 0
+        table = sql.SQL(quote_table(target_table))
+        col_list = sql.SQL(", ").join(sql.Identifier(c) for c in columns)
+        suffix = sql.SQL(" ON CONFLICT DO NOTHING") if on_conflict_do_nothing else sql.SQL("")
+        n = 0
+        for off in range(0, len(rows), _BULK_DML_BATCH):
+            chunk = rows[off : off + _BULK_DML_BATCH]
+            tuples_sql = sql.SQL(", ").join(
+                sql.SQL("({})").format(
+                    sql.SQL(", ").join(sql.Literal(v) for v in row)
+                )
+                for row in chunk
+            )
+            cur.execute(
+                sql.SQL("INSERT INTO {} ({}) VALUES {}{}").format(
+                    table, col_list, tuples_sql, suffix
+                )
+            )
+            n += len(chunk)
+        return n
+
     # --- bulk load -------------------------------------------------------
     def copy_rows(
         self, target_table: str, columns: Sequence[str], rows: Iterable[Sequence[object]]
@@ -380,7 +476,11 @@ class PsycopgDriver(TargetDriver):
         with self._bulk_load_session():
             with self.conn.transaction():
                 with self.conn.cursor() as cur:
-                    return self._copy_into_cursor(cur, qt, cols, len(columns), rows)
+                    if self._proxy_allows_copy(cur, qt):
+                        return self._copy_into_cursor(cur, qt, cols, len(columns), rows)
+                    return self._exec_literal_inserts(
+                        cur, target_table, columns, [tuple(r) for r in rows]
+                    )
 
     def load_range(
         self,
@@ -396,14 +496,20 @@ class PsycopgDriver(TargetDriver):
         """
         qt = quote_table(target_table)
         cols = ", ".join(quote_ident(c) for c in columns)
-        delete = "DELETE FROM {}{}".format(qt, " WHERE {}".format(where) if where else "")
+        prefix = "/*helios:shard=all*/ " if self._is_proxy_sharded() else ""
+        delete = "{}DELETE FROM {}{}".format(prefix, qt, " WHERE {}".format(where) if where else "")
         n = 0
         with self._bulk_load_session():
             with self.conn.transaction():
                 with self.conn.cursor() as cur:
                     cur.execute(delete)
-                    if use_copy:
+                    eff_copy = bool(use_copy and self._proxy_allows_copy(cur, qt))
+                    if eff_copy:
                         n = self._copy_into_cursor(cur, qt, cols, len(columns), rows)
+                    elif self._is_proxy_sharded():
+                        n = self._exec_literal_inserts(
+                            cur, target_table, columns, [tuple(r) for r in rows]
+                        )
                     else:
                         placeholders = "(" + ", ".join(["%s"] * len(columns)) + ")"
                         stmt = "INSERT INTO {} ({}) VALUES {}".format(qt, cols, placeholders)
@@ -428,6 +534,14 @@ class PsycopgDriver(TargetDriver):
         with self._bulk_load_session():
             with self.conn.transaction():
                 with self.conn.cursor() as cur:
+                    if self._is_proxy_sharded():
+                        return self._exec_literal_inserts(
+                            cur,
+                            target_table,
+                            columns,
+                            materialized,
+                            on_conflict_do_nothing=on_conflict_do_nothing,
+                        )
                     self._exec_each(cur, stmt, materialized)
         return len(materialized)
 
@@ -472,7 +586,7 @@ class PsycopgDriver(TargetDriver):
         items = list(by_key.values())
         with self._apply_scope():
             with self.conn.cursor() as cur:
-                if self.capabilities.batch_upsert and len(items) > 1:
+                if self.capabilities.batch_upsert and len(items) > 1 and not self._is_proxy_sharded():
                     for off in range(0, len(items), _BULK_DML_BATCH):
                         chunk = items[off : off + _BULK_DML_BATCH]
                         tuples_sql = sql.SQL(", ").join(
@@ -555,7 +669,8 @@ class PsycopgDriver(TargetDriver):
         table = sql.SQL(quote_table(target_table))
         with self._apply_scope():
             with self.conn.cursor() as cur:
-                if self.capabilities.batch_upsert and len(materialized) > 1:
+                sharded = self._is_proxy_sharded()
+                if self.capabilities.batch_upsert and len(materialized) > 1 and not sharded:
                     for off in range(0, len(materialized), _BULK_DML_BATCH):
                         chunk = materialized[off : off + _BULK_DML_BATCH]
                         if len(key_cols) == 1:
@@ -578,11 +693,12 @@ class PsycopgDriver(TargetDriver):
                         if cur.rowcount and cur.rowcount > 0:
                             deleted += cur.rowcount
                 else:
+                    prefix = sql.SQL("/*helios:shard=all*/ ") if sharded else sql.SQL("")
                     for k in materialized:
                         conds = sql.SQL(" AND ").join(
                             sql.SQL("{} = {}").format(sql.Identifier(kc), sql.Literal(v))
                             for kc, v in zip(key_cols, k))
-                        cur.execute(sql.SQL("DELETE FROM {} WHERE {}").format(table, conds))
+                        cur.execute(sql.SQL("{}DELETE FROM {} WHERE {}").format(prefix, table, conds))
                         if cur.rowcount and cur.rowcount > 0:
                             deleted += cur.rowcount
         return deleted

@@ -13,7 +13,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import List, Optional
+from typing import Dict, List, Optional, Sequence as TypingSeq, Set
 
 
 class DataTypeKind(str, Enum):
@@ -366,3 +366,42 @@ class Schema:
     types: List[UserType] = field(default_factory=list)
     synonyms: List[Synonym] = field(default_factory=list)
     grants: List[Grant] = field(default_factory=list)
+
+
+def order_tables_by_fk(tables: TypingSeq[Table]) -> List[Table]:
+    """Return *tables* ordered parent-before-child by foreign-key references.
+
+    Self-references are ignored and cycles preserve their original relative order.
+    """
+    n = len(tables)
+    if n < 2:
+        return list(tables)
+    idx_by_name: Dict[str, int] = {}
+    for i, t in enumerate(tables):
+        idx_by_name[t.name.lower()] = i
+    deps: List[Set[int]] = []
+    for i, t in enumerate(tables):
+        d: Set[int] = set()
+        for fk in t.foreign_keys:
+            ref = fk.references_table.split(".")[-1].lower()
+            j = idx_by_name.get(ref)
+            if j is not None and j != i:
+                d.add(j)
+        deps.append(d)
+    emitted: Set[int] = set()
+    ordered: List[int] = []
+    remaining = list(range(n))
+    progressed = True
+    while remaining and progressed:
+        progressed = False
+        nxt: List[int] = []
+        for i in remaining:
+            if deps[i] <= emitted:
+                ordered.append(i)
+                emitted.add(i)
+                progressed = True
+            else:
+                nxt.append(i)
+        remaining = nxt
+    ordered.extend(remaining)
+    return [tables[i] for i in ordered]

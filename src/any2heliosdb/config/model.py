@@ -66,12 +66,15 @@ class TargetConfig:
     # Seconds to wait to establish the target connection before failing (consumed
     # by the psycopg conninfo and the native Oracle-wire driver's connect).
     connect_timeout: int = 10
+    tenant: Optional[str] = None
+    branch: Optional[str] = None
 
     def to_dsn(self) -> TargetDsn:
         return TargetDsn(
             host=self.host, port=self.port, dbname=self.dbname, user=self.user,
             password=_resolve_password(self.password_env, self.password),
             sslmode=self.sslmode, connect_timeout=self.connect_timeout,
+            tenant=self.tenant, branch=self.branch,
         )
 
 
@@ -174,13 +177,49 @@ class CdcConfig:
 
 
 @dataclass
+class ProxyConfig:
+    """Optional HeliosProxy v3.3.2 control-plane and sharding settings."""
+
+    admin_url: Optional[str] = None
+    admin_token_env: Optional[str] = None
+    admin_token: Optional[str] = None
+    hold_ms: int = 5000
+    max_lag_bytes: int = 0
+    invalidate_cache: bool = False
+    sharded: Optional[bool] = None
+
+    def resolved_token(self) -> Optional[str]:
+        return _resolve_password(self.admin_token_env, self.admin_token)
+
+
+@dataclass
+class LlmConfig:
+    """Optional LLM configuration for procedural migration (``--ai-rewrite``)."""
+
+    provider: str = "ollama"
+    base_url: str = "http://127.0.0.1:11434"
+    model: str = "qwen2.5-coder:7b"
+    api_key_env: Optional[str] = None
+    api_key: Optional[str] = None
+    max_attempts: int = 3
+    timeout_sec: int = 60
+    temperature: float = 0.1
+
+    def resolved_api_key(self) -> Optional[str]:
+        return _resolve_password(self.api_key_env, self.api_key)
+
+
+@dataclass
 class ProjectConfig:
     source: SourceConfig = field(default_factory=SourceConfig)
     target: TargetConfig = field(default_factory=TargetConfig)
     options: Options = field(default_factory=Options)
     cdc: CdcConfig = field(default_factory=CdcConfig)
-    # Ora2Pg-style overrides
+    proxy: ProxyConfig = field(default_factory=ProxyConfig)
+    llm: LlmConfig = field(default_factory=LlmConfig)
+    # Ora2Pg-style overrides & PII masking rules (table.column -> strategy)
     data_type: Dict[str, str] = field(default_factory=dict)
     modify_type: Dict[str, str] = field(default_factory=dict)
+    mask: Dict[str, str] = field(default_factory=dict)
     # Cached capability snapshot from the wizard's smoke test (informational).
     capability: Dict[str, object] = field(default_factory=dict)

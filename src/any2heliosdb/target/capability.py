@@ -15,7 +15,8 @@ implements transactional DDL or temp tables.
 """
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+import json
+from typing import TYPE_CHECKING, Tuple
 
 from ..constants import Edition
 from .base import CapabilityMatrix, detect_edition, supports_concurrent_writes
@@ -106,6 +107,29 @@ def _probe_multi_statement_txn(conn: "psycopg.Connection") -> bool:
         except Exception:
             pass
         conn.autocommit = prev_autocommit
+
+
+def _probe_helios_proxy(conn: "psycopg.Connection") -> Tuple[bool, bool]:
+    """Detect HeliosProxy and whether ``[sharding] enabled = true`` is active."""
+    try:
+        with conn.cursor() as c:
+            c.execute("EXPLAIN (HELIOS, FORMAT JSON) SELECT 1")
+            rows = c.fetchall()
+        if not rows:
+            return False, False
+        raw = rows[0][0]
+        payload = json.loads(raw) if isinstance(raw, str) else raw
+        if isinstance(payload, list) and payload:
+            payload = payload[0]
+        if isinstance(payload, dict) and ("route_reason" in payload or "classification" in payload):
+            return True, bool(payload.get("sharding"))
+    except Exception:  # noqa: BLE001
+        if not getattr(conn, "autocommit", True) and hasattr(conn, "rollback"):
+            try:
+                conn.rollback()
+            except Exception:  # noqa: BLE001
+                pass
+    return False, False
 
 
 def probe_capabilities(conn: "psycopg.Connection", banner: str) -> CapabilityMatrix:
@@ -264,6 +288,8 @@ def probe_capabilities(conn: "psycopg.Connection", banner: str) -> CapabilityMat
         attempt("DROP TABLE IF EXISTS {}chld CASCADE".format(_PREFIX))
         attempt("DROP TABLE IF EXISTS {}par CASCADE".format(_PREFIX))
 
+        cm.via_proxy, cm.proxy_sharded = _probe_helios_proxy(conn)
+
         _drop_all(conn)
     finally:
         conn.autocommit = prev_autocommit
@@ -287,5 +313,7 @@ def probe_capabilities(conn: "psycopg.Connection", banner: str) -> CapabilityMat
         "database_branches": cm.database_branches,
         "enforces_check": cm.enforces_check,
         "enforces_fk": cm.enforces_fk,
+        "via_proxy": cm.via_proxy,
+        "proxy_sharded": cm.proxy_sharded,
     }
     return cm

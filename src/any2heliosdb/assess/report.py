@@ -43,6 +43,7 @@ class AssessmentReport:
     gaps: List[Dict[str, Any]] = field(default_factory=list)
     routine_costs: List[Dict[str, Any]] = field(default_factory=list)
     readiness_pct: float = 100.0
+    sharding_plan: Optional[Dict[str, Any]] = None
 
 
 def cached_target_edition(cfg: Any) -> Edition:
