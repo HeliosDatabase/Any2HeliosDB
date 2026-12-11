@@ -3,7 +3,7 @@
 All notable changes to Any2HeliosDB are documented here. This project adheres to
 [Semantic Versioning](https://semver.org/).
 
-## [1.5.0] — 2026-12-10
+## [1.5.0] — 2026-12-11
 
 ### Added
 - **HeliosDB-Nano `v5.0.1` capability & fast-path support:**
@@ -18,7 +18,7 @@ All notable changes to Any2HeliosDB are documented here. This project adheres to
   - Added constant-time Bearer token comparison (`hmac.compare_digest`), Official MCP Registry (`server.json` + `mcp-name` ownership token), `glama.json`, `.claude-plugin/plugin.json` + `skills/any2heliosdb/SKILL.md`, and multi-arch `Dockerfile`.
 - **HeliosProxy `v3.3.2` sharding, cutover & branch rehearsal:**
   - Auto-detected Proxy & sharding via `EXPLAIN (HELIOS, FORMAT JSON) SELECT 1`, added `SET helios.tenant` / `USE BRANCH` session pinning, forced `CopySplit` text `COPY` for sharded tables + literal `INSERT` broadcast for `reference`/`local` tables, and prefixed keyless/range `DELETE`s with `/*helios:shard=all*/`.
-  - Added `[proxy]` config (`admin_url`, `admin_token_env`, `invalidate_cache`, `sharded`), `ProxyAdminClient`, post-load/CDC cache invalidation, `a2h cutover` + MCP `cutover` with automatic parity-failure rollback, `a2h assess --sharding`, `a2h export --proxy-config`, MCP `sharding_plan`, and `a2h migrate --sandbox-branch` (`--branch-ttl`, `--drop-branch`).
+  - Added `[proxy]` config (`admin_url`, `admin_token_env`, `hold_ms`, `max_lag_bytes`, `max_lag_seconds`, `invalidate_cache`, `sharded`), `ProxyAdminClient`, post-load/CDC cache invalidation, `a2h cutover` + MCP `cutover` with automatic parity-failure rollback, `a2h assess --sharding`, `a2h export --proxy-config`, MCP `sharding_plan`, and `a2h migrate --sandbox-branch` (`--branch-ttl`, `--drop-branch`/`--keep-branch`, `--auto-drop`).
 - **SQLite source, community wedges & v2.0 procedural branch rewrite:**
   - Added zero-dependency **`sqlite`** 5th source dialect (`SQLiteAdapter` + `map_sqlite_type` + `SqliteSnapshotSource` CDC `sqlite_diff` + wizard/doctor support) and **`a2h demo`** (<1s zero-setup end-to-end showcase including a live `4I/1U/1D` CDC cycle and final `a2h diff` parity gate).
   - Added standalone **`a2h diff`** (`text|json|markdown|junit`, `--emit-repair-sql`), MCP `diff`, and `.github/actions/any2heliosdb-diff/action.yml`.

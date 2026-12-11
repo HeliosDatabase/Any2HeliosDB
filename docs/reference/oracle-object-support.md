@@ -28,14 +28,6 @@ writes the target DDL to `schema.sql` **and** the procedural source verbatim to
 > A `DEGRADED` gap means: the migration proceeds and the data lands correctly,
 > but that object needs a human to port it. It never blocks the run.
 
-## Roadmap
+## AI procedural migration (`v1.5.0+`, opt-in)
 
-**AI-native procedural migration** is the v2.0.0 goal — an LLM (**Ollama** or a
-**RESTful / OpenAI-compatible** endpoint) analyzes each object + its dependencies,
-adapts it to the target dialect, and tests it in an **ephemeral metadata-only
-sandbox** before migrating working code; objects it can't get working fall back to
-a pinpointed refactoring-effort estimate. See
-**[docs/roadmap/v2.0.0.md](../roadmap/v2.0.0.md)**. (A hand-written deterministic
-PL/SQL → PL/pgSQL transpiler is treated as **obsolete in the AI era**.) v1.0.0's
-introspection already captures every procedural object's verbatim source, so
-v2.0.0 builds on that foundation.
+**AI-native procedural migration** is shipped as opt-in (`--ai-rewrite` / `--estimate-refactor`) starting in `v1.5.0` — an LLM (**Ollama** or an **OpenAI-compatible** endpoint configured under `[llm]`) analyzes each object + its dependencies, adapts it to the target dialect, and tests it in an **ephemeral sandbox** (`nano_branch` / `nano_branch_hybrid` on HeliosDB-Nano `v5.0.1`, or a temporary schema on PostgreSQL) before deploying verified routines to the target; objects it cannot verify within the retry budget fall back cleanly to `refactoring_estimation.md`. See **[docs/roadmap/v2.0.0.md](../roadmap/v2.0.0.md)**.

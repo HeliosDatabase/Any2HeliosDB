@@ -1,8 +1,8 @@
 # CLI reference (`a2h`)
 
 `a2h` (alias `any2heliosdb`) is the single entry point — a modern, Python
-successor to Ora2Pg for migrating **Oracle / MySQL / PostgreSQL / SQL Server**
-into **HeliosDB-Nano (`v5.0.1`)** or **stock PostgreSQL (14–18)**. It is built
+successor to Ora2Pg for migrating **Oracle / MySQL / PostgreSQL / SQL Server / SQLite**
+into **HeliosDB-Nano (`v5.0.1`)**, **HeliosProxy (`v3.3.2`)**, or **stock PostgreSQL (14–18)**. It is built
 with Typer + Rich; run `a2h --help` or `a2h <command> --help` for the live
 signature of any command.
 
@@ -29,7 +29,7 @@ copy-pasteable end-to-end walkthroughs see the
 | Command | One-liner |
 |---|---|
 | `doctor` | Check the local environment: core deps + which source-DB drivers are available. |
-| `demo` | Zero-setup `<1s` end-to-end migration showcase (SQLite SaaS schema → target). |
+| `demo` | Zero-setup end-to-end showcase (SQLite SaaS schema → assess/export/migrate/CDC/diff). |
 | `wizard` | Interactively configure source + target and run a smoke test (replaces `ora2pg.conf`). |
 | `assess` | Object inventory, type mapping, cost estimate, sharding preview, target gaps (read-only). |
 | `export` | Export the source schema as HeliosDB DDL and optionally a validated HeliosProxy `proxy.toml`. |
@@ -77,8 +77,8 @@ Every config-aware command loads the TOML named by `-c/--config` (default
 `config.toml` in the working directory). If the file is missing you get
 `config not found: <path> (run \`a2h wizard\`)`; if it is malformed you get
 `could not parse <path>: <detail>`. See [configuration](../guides/configuration.md)
-for the full schema (`[source]` / `[target]` / `[options]` / `[data_type]` /
-`[modify_type]` / `[capability]`).
+for the full schema (`[source]` / `[target]` / `[options]` / `[cdc]` / `[proxy]` /
+`[llm]` / `[mask]` / `[data_type]` / `[modify_type]` / `[capability]`).
 
 ### Passwords come from environment variables
 
@@ -118,6 +118,7 @@ bookkeeping a run needs:
                        #    PostgreSQL LSN (the slot is the real cursor) for display
     epoch.id           # PostgreSQL logical only: "system_identifier:timeline_id"
                        #    so a PITR/cluster swap fails closed instead of corrupting
+    sqlite_state.json  # SQLite snapshot-diff CDC state (`mode = "sqlite_diff"`)
 ```
 
 `status` / `resume` locate the same manifest (`manifest.db`, or the `manifest.nano`
@@ -186,7 +187,7 @@ $ a2h doctor
 └───────────────┴───────────┴─────────────────────────────────────────┘
 ```
 
-Probed modules: `psycopg`, `oracledb`, `pymysql`, `mysql-replication` (`pymysqlreplication`), `pyodbc`, `heliosdb_nano`, `typer`, `rich`.
+Probed modules: `psycopg`, `sqlite3`, `oracledb`, `pymysql`, `mysql-replication` (`pymysqlreplication`), `pyodbc`, `heliosdb_nano`, `typer`, `rich`.
 
 **Exit codes.** Always `0` — `doctor` reports, it does not fail.
 
@@ -203,9 +204,9 @@ test**, and write `config.toml`. The modern replacement for hand-editing
 **Arguments / options.** None (it is fully interactive). It always writes to
 `config.toml` in the working directory.
 
-**What it does.** Prompts for the source (dialect `oracle`/`mysql`/`postgresql`/`mssql`,
+**What it does.** Prompts for the source (dialect `oracle`/`mysql`/`postgresql`/`mssql`/`sqlite`,
 host, port — defaulted per dialect: 1521/3306/5432/1433 — user, `password_env` or
-a literal password, then `service_name` for Oracle or `database` for
+a literal password, then `service_name` for Oracle, file path for SQLite, or `database` for
 MySQL/PostgreSQL/MSSQL, then the schema to migrate), the target (driver
 `psycopg`/`nano_embedded`/`mysql`/`native`), and `output_dir`. Then it runs
 `smoke_test`: connect both ends, read the source version + default schema, read
@@ -221,7 +222,7 @@ string distinct from `NULL` (`null_empty_fidelity`).
 $ a2h wizard
 Any2HeliosDB setup wizard
 Source database
-  dialect [oracle/mysql/postgresql/mssql] (oracle): oracle
+  dialect [oracle/mysql/postgresql/mssql/sqlite] (oracle): oracle
   ...
 Running smoke test...
   source_version         21.0.0.0.0
@@ -238,8 +239,10 @@ Running smoke test...
 wrote config.toml. Next: a2h assess then a2h migrate.
 ```
 
-A subset of the probe (`copy*`, `batch_*`, `enforces*`, `target_edition`) is cached into the
-config's `[capability]` block (`assess` uses `target_edition` offline when set).
+A subset of the probe (`copy*`, `batch_*`, `enforces*`, `target_edition`,
+`uuidv7`, `gen_random_uuid`, `database_branches`, `json_table`) is cached into the
+config's `[capability]` block (`assess` uses `target_edition` offline and `export`
+honors cached capability flags such as `uuidv7` when set).
 If the smoke test fails (e.g. the target is down) the wizard asks whether to save
 the config anyway so you can fix connectivity and re-run.
 
@@ -269,10 +272,11 @@ it connects and introspects the **source** only; the target is never touched.
 | `--estimate-refactor` | off | Emit Markdown Refactoring Estimation Review for stored routines and triggers. |
 | `--app-impact PATH` | — | Also write `migration_impact.json` for `CodeKB-MCP`. |
 
-**Prints.** For `text`: an inventory (counts of tables/columns/views/sequences/
-etc.) and, per table, every column as `source_type -> target_sql`, plus the
-estimated migration cost in person-days. `json` is the full structured report;
-`html` is a standalone page. The per-column **provenance** (`default`,
+**Prints.** For `text`: overall readiness (`readiness_pct`), an inventory
+(counts of tables/columns/views/sequences/etc.), per-table column mappings
+`source_type -> target_sql`, per-table readiness (`table_readiness`), enterprise
+licensing/complexity flags (`licensing_flags`), and estimated migration cost in
+person-days. `json` is the full structured report; `html` is a standalone executive scorecard page. The per-column **provenance** (`default`,
 `data_type_override`, or `modify_type_override`) is carried in the JSON/HTML and
 lets you confirm your `[data_type]` / `[modify_type]` overrides took effect.
 
@@ -378,7 +382,7 @@ targets, chunks serialize automatically.
 | `-c`, `--config PATH` | `config.toml` | Project config. |
 | `--sandbox-branch NAME` | — | Rehearse migration inside an isolated HeliosDB CoW branch (`--branch-ttl`, `--drop-branch`). |
 | `--branch-ttl TTL` | `1h` | Branch expiration TTL for `--sandbox-branch`. |
-| `--drop-branch` | off | Drop `--sandbox-branch` on completion instead of waiting for TTL expiry. |
+| `--drop-branch` / `--keep-branch` | `--keep-branch` | Drop `--sandbox-branch` on completion instead of waiting for TTL expiry (alias `--auto-drop`). |
 | `--ai-rewrite` | off | Translate and sandbox-verify stored routines/triggers via `[llm]`, writing `refactoring_estimation.md` for deferred objects. |
 
 (Tuning — `parallelism`, `batch_size`, `prefer_copy`, `preserve_case`,
@@ -633,8 +637,9 @@ mismatch (BLOCKER), so it gates CI alongside the other `test-*` checks.
 ## Change data capture
 
 A GoldenGate-style **Extract → trail → Replicat** pipeline where capture and
-apply advance on independent, durable cursors. v1 capture is Oracle
-**SCN-watermark**; a log-based **MySQL binlog** source is also implemented. See
+apply advance on independent, durable cursors. Capture supports Oracle
+**SCN-watermark**, **MySQL binlog**, **PostgreSQL logical decoding (`test_decoding`)**,
+and **SQLite snapshot-diff (`sqlite_diff`)**. See
 [docs/cdc.md](../cdc.md) for the full model and
 [examples scenario 5](../guides/examples.md#scenario-5) for runnable cycles.
 
@@ -682,6 +687,12 @@ workflow. Over MCP, the `extract` tool takes `refresh_tables` / `drop` /
   `trail/<name>/binlog.pos`; the first run anchors at the server's current
   position and captures nothing. Needs the [`mysql-cdc` extra](#a2h-doctor) and
   server prerequisites (below).
+- **PostgreSQL (logical decoding).** `test_decoding` slot capture (real I/U/D
+  incl. **deletes** and pre-images for PK changes), with LSN mirrored in
+  `binlog.pos` and cluster epoch safety in `epoch.id`.
+- **SQLite (`sqlite_diff`).** Snapshot-diff capture against atomically saved
+  `trail/<name>/sqlite_state.json`, emitting child-before-parent `D` and
+  parent-before-child `I`/`U` records with `[watermark, seq]` positions.
 
 **Prints.**
 
@@ -721,7 +732,7 @@ are skipped with a warning.
 
 | Option | Default | Purpose |
 |---|---|---|
-| `--reconcile-deletes` / `--no-deletes` | **mode-aware**: on for the Oracle SCN source, off for the log-based sources (MySQL binlog, PostgreSQL logical) | Reconcile deletes via a source/target key-set diff: target rows whose PK is absent from the source's current key set are removed (a full O(keys) pass). The Oracle SCN source emits no delete events, so reconciliation defaults ON there; the log-based sources already carry explicit `D` records, so it defaults OFF (reconciling against the *live* source key set can also race a not-yet-applied PK-changing UPDATE and delete its old-key row ahead of the move). Passing either flag explicitly overrides the default for any source. |
+| `--reconcile-deletes` / `--no-deletes` | **mode-aware**: on for the Oracle SCN source, off for MySQL binlog, PostgreSQL logical, and SQLite snapshot-diff | Reconcile deletes via a source/target key-set diff: target rows whose PK is absent from the source's current key set are removed (a full O(keys) pass). The Oracle SCN source emits no delete events, so reconciliation defaults ON there; MySQL binlog, PG logical, and SQLite snapshot-diff already carry explicit `D` records, so it defaults OFF. Passing either flag explicitly overrides the default for any source. |
 
 **Prints.** `replicat NAME: applied <n> change(s), deleted <d>, from <r> read;
 cursor=<c>`, plus warnings (e.g. PK-less tables skipped). If any record was parked
@@ -759,7 +770,7 @@ registry (`<output_dir>/cdc.db`). Connects to nothing **unless** `--lag` is give
 
 | Option | Purpose |
 |---|---|
-| `--lag` | Also compute each extract's replication lag by querying the source: PostgreSQL slot `confirmed_flush_lsn` vs `pg_current_wal_lsn()` (bytes of WAL still pinned), MySQL trailed binlog coordinate vs the server head, Oracle watermark SCN vs current SCN. Best-effort — an unreachable source prints `lag: unavailable`. |
+| `--lag` | Also compute each extract's replication lag by querying the source: PostgreSQL slot `confirmed_flush_lsn` vs `pg_current_wal_lsn()` (bytes of WAL still pinned), MySQL trailed binlog coordinate vs the server head, Oracle watermark SCN vs current SCN, or SQLite pending snapshot-diff changes. Best-effort — an unreachable source prints `lag: unavailable`. |
 
 **Prints.** One line per extract — name, schema, table count, capture watermark,
 apply cursor, state (`registered` → `capturing` → `applying`), and (when any are
@@ -805,7 +816,7 @@ launch for an agent that spawns the server as a subprocess.
 | `--tokens` | — | `token:role[,token:role…]` inline (else `$A2H_MCP_TOKENS`). Roles: `viewer` \| `operator` \| `admin`. |
 | `--tokens-file` | — | Path to a `token:role`-per-line file (else `$A2H_MCP_TOKENS_FILE`). The file wins over the env var on a clash. |
 | `--stdio-role` | `admin` | Role granted to the local stdio caller (stdio has no Bearer check). |
-| `--tool-profile` | `full` | `full` (18 individual tools) or `compact` (`a2h(action, args)` + `a2h_list_actions`). |
+| `--tool-profile` | `full` | `full` (23 individual tools) or `compact` (`a2h(action, args)` + `a2h_list_actions`). |
 | `--allow-non-loopback` | `false` | Permit plaintext HTTP bind on non-loopback hosts (prefer TLS reverse proxy). |
 
 **Notes.** The HTTP transport **refuses to start with zero tokens** (it would be
@@ -856,9 +867,11 @@ a2h demo [--target-dsn URL] [--dir PATH] [--keep] [--json]
 
 Seeds a multi-table SaaS SQLite database (`currencies`, `organizations`,
 `orders`, `order_items`) and runs `assess` + `export` (`proxy.toml` +
-`schema.sql`) + `migrate` + `test` / `test-count` / `test-data` + `app-impact`.
-Uses `heliosdb_nano` when installed or falls back to an in-process target harness
-when offline.
+`schema.sql`) + `migrate` (314 rows) + `test` / `test-count` / `test-data` +
+a live `4I/1U/1D` SQLite CDC cycle (`extract` + `replicat`, 317 final rows) +
+full `diff` + `app-impact`, rendered as a Rich showcase table (or JSON with `--json`).
+Uses `--target-dsn` (PostgreSQL / HeliosDB-Nano / HeliosProxy), `heliosdb_nano` when installed,
+or an offline target harness on bare laptops.
 
 ### `a2h diff`
 
@@ -874,7 +887,7 @@ repair statements.
 ### `a2h clone`
 
 ```bash
-a2h clone [-c config.toml] [--target-nano PATH] [--where table=expr ...] [--limit N] [--sample-pct P] [--mask tbl.col=strategy ...] [--seed S]
+a2h clone [-c config.toml] [--target-nano PATH] [--where table=expr ...] [--limit N] [--sample-pct|--sample P] [--mask tbl.col=strategy ...] [--seed S]
 ```
 
 Produces a referentially-intact, deterministically masked subset in the target

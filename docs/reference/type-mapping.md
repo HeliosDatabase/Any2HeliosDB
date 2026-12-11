@@ -91,13 +91,13 @@ the translation. The table above therefore applies to the `psycopg` path; on
 
 ## Other source dialects
 
-The same engine ships mappers for MySQL, SQL Server, and PostgreSQL sources
-(`map_mysql_type`, `map_mssql_type`, `map_postgresql_type` in
-[`typemap/defaults.py`](../../src/any2heliosdb/typemap/defaults.py)). All three
-source adapters are **validated end-to-end** (see the
-[README compatibility matrix](../../README.md#compatibility-matrix)): the MySQL
+The same engine ships mappers for MySQL, SQL Server, PostgreSQL, and SQLite sources
+(`map_mysql_type`, `map_mssql_type`, `map_postgresql_type`, `map_sqlite_type` in
+[`typemap/defaults.py`](../../src/any2heliosdb/typemap/defaults.py)). All source
+adapters are **validated end-to-end** (see the
+[README compatibility matrix](../../README.md#source-dialect--runnable-target-matrix)): the MySQL
 and SQL Server mappings are detailed in
-[MySQL & SQL Server](../migration/mysql-and-mssql.md), and PostgreSQL as a
+[MySQL & SQL Server](../migration/mysql-and-mssql.md), PostgreSQL as a
 *source* is validated end-to-end (Pagila — see the
-[compatibility matrix](../../README.md#compatibility-matrix) and
-[examples](../guides/examples.md)).
+[compatibility matrix](../../README.md#source-dialect--runnable-target-matrix) and
+[examples](../guides/examples.md)), and SQLite 3 is built into `a2h demo` via stdlib `sqlite3`.

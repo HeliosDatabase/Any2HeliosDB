@@ -18,9 +18,9 @@ Start with the [project README](../README.md) for the tagline, install, and the
   reference, env-var password handling, driver selection (`psycopg` / `nano_embedded` / `mysql` / `native`),
   and tuning (`parallelism`, `prefer_copy`, `copy_format`, `bulk_load_gucs`, `preserve_case`, `output_dir`).
 - **[Worked examples](guides/examples.md)** — copy-pasteable end-to-end scenarios:
-  Oracle/MySQL/SQL Server → HeliosDB-Nano / PostgreSQL, PostgreSQL/Nano → MySQL
-  migrate-back, CDC (SCN-watermark + MySQL binlog + PG logical), interrupted-load resume,
-  and type overrides.
+  Oracle/MySQL/SQL Server/SQLite → HeliosDB-Nano / HeliosProxy / PostgreSQL, PostgreSQL/Nano → MySQL
+  migrate-back, CDC (SCN-watermark + MySQL binlog + PG logical + SQLite snapshot-diff), interrupted-load resume,
+  type overrides, `demo`, `diff`, masked `.nano` `clone`, and `cutover`.
 - **[CDC operations runbook](guides/cdc-operations.md)** — running CDC unattended:
   scheduling, lag monitoring, trail retention, dead-letter triage, slot teardown,
   and a fail-closed recovery cheatsheet.
@@ -65,7 +65,7 @@ Start with the [project README](../README.md) for the tagline, install, and the
 
 - **[Roadmap](roadmap/README.md)** — what's next, including
   **[v2.0.0 — AI-native procedural migration](roadmap/v2.0.0.md)**: connect an LLM
-  (Ollama / RESTful) that analyzes each object + its dependencies, adapts it to the
-  target dialect, tests it in an ephemeral metadata-only sandbox, and migrates
-  working code (with a refactoring-effort estimate as the fallback). A deterministic
-  PL/SQL→PL/pgSQL transpiler is treated as obsolete in the AI era.
+  (Ollama / OpenAI-compatible) that analyzes each object + its dependencies, adapts it to the
+  target dialect, tests it in an ephemeral sandbox, and migrates
+  working code (with a refactoring-effort estimate as the fallback). Shipped in opt-in
+  form (`--ai-rewrite` / `--estimate-refactor`) starting in `v1.5.0`.

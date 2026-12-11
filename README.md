@@ -154,8 +154,8 @@ MySQL → HeliosDB-Nano / PostgreSQL is validated end-to-end (migrate +
 `test` / `test-count` / `test-data`): `information_schema` introspection,
 `TINYINT(1)` → `BOOLEAN`, `''` preserved (MySQL doesn't fold it to NULL),
 BLOB/unicode intact. CDC capture covers **Oracle** (SCN-watermark), **MySQL
-binlog**, and **PostgreSQL logical decoding** (`test_decoding`); Oracle
-LogMiner and SQL Server CDC remain [roadmap](docs/cdc.md).
+binlog**, **PostgreSQL logical decoding** (`test_decoding`), and **SQLite
+snapshot-diff** (`sqlite_diff`); Oracle LogMiner and SQL Server CDC remain [roadmap](docs/cdc.md).
 
 Minimum target floors (full details in
 [docs/heliosdb-compatibility.md](docs/heliosdb-compatibility.md)):
@@ -254,7 +254,7 @@ When targeting **HeliosProxy (`v3.3.2`)**, `a2h` auto-detects `[sharding]` via
 | [CDC](docs/cdc.md) | Extract → trail → Replicat, the verbs, v1 limits, v2 roadmap. |
 | [MCP server](docs/mcp.md) | Expose the toolkit as MCP tools (Bearer auth, RBAC, compact profile). |
 | [CLI reference](docs/reference/cli.md) | Every `a2h` command and option. |
-| [Type mapping](docs/reference/type-mapping.md) | The full Oracle→PG/Nano table + overrides. |
+| [Type mapping](docs/reference/type-mapping.md) | Oracle/MySQL/MSSQL/PostgreSQL/SQLite → PG/Nano type rules + overrides. |
 | [HeliosDB compatibility](docs/heliosdb-compatibility.md) | Supported targets, minimum versions, and runtime capability probing. |
 | [Troubleshooting](docs/troubleshooting.md) | Common issues and minimum builds. |
 | [llms.txt](llms.txt) | Truthful machine-readable capability manifest for coding agents. |

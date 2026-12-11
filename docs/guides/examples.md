@@ -28,9 +28,10 @@ fixture.
 - [Scenario 2 — MySQL → Stock PostgreSQL](#scenario-2)
 - [Scenario 3 — HeliosDB-Nano / PostgreSQL → MySQL (migrate-back)](#scenario-3)
 - [Scenario 4 — SQL Server → HeliosDB-Nano / PostgreSQL](#scenario-4)
-- [Scenario 5 — CDC: Oracle SCN-watermark & MySQL binlog](#scenario-5)
+- [Scenario 5 — CDC: Oracle SCN-watermark, MySQL binlog, PG logical & SQLite diff](#scenario-5)
 - [Scenario 6 — Interrupted load → status → resume](#scenario-6)
 - [Scenario 7 — `[data_type]` / `[modify_type]` overrides](#scenario-7)
+- [Scenario 8 — Zero-setup `demo`, CI `diff`, PII-masked `.nano` `clone`, & `cutover`](#scenario-8)
 
 ---
 
@@ -56,7 +57,7 @@ a2h doctor                          # confirm psycopg + oracledb are 'available'
 $ a2h wizard
 Any2HeliosDB setup wizard
 Source database
-  dialect [oracle/mysql/postgresql/mssql] (oracle): oracle
+  dialect [oracle/mysql/postgresql/mssql/sqlite] (oracle): oracle
   host (127.0.0.1): db.internal
   port (1521): 1521
   user: hr
@@ -212,8 +213,7 @@ user = "postgres"
 
 [options]
 output_dir = "./out"
-parallelism = 1        # Lite rejects concurrent txns today; 1 avoids wasted
-                       # parallel attempts (the serial-retry pass converges anyway)
+parallelism = 4        # concurrent chunk workers on Nano (>= 3.60.7) / PG 14-18
 ```
 
 ```bash
@@ -386,12 +386,14 @@ reachable without provisioning a CA on the migration host. CDC for SQL Server
 
 ---
 
-## Scenario 5 — CDC: Oracle SCN-watermark & MySQL binlog {#scenario-5}
+## Scenario 5 — CDC: Oracle SCN-watermark, MySQL binlog, PG logical & SQLite diff {#scenario-5}
 
 After an initial `migrate`, keep the target current with the **Extract → trail →
 Replicat** cycle. Apply (`replicat`) is validated on **Stock PostgreSQL (14–18)**
 and **HeliosDB-Nano (`>= 3.58.5`, recommended `v5.0.1`)** (older Nano is refused
-at runtime with a clear error) — see the [CDC doc](../cdc.md). The three verbs
+at runtime with a clear error) — see [docs/cdc.md](../cdc.md) for Oracle SCN,
+MySQL binlog, PostgreSQL `test_decoding` logical decoding, and SQLite
+`sqlite_diff` snapshot-diff capture. The three verbs
 are detailed in the [CLI reference](../reference/cli.md#change-data-capture).
 
 ### 5a. Oracle SCN-watermark with delete reconciliation
@@ -582,6 +584,30 @@ base types (`INTEGER`, `BIGINT`, `TEXT`, `BYTEA`, `TIMESTAMP`, `TIMESTAMPTZ`,
 `BOOLEAN`, `JSON`, `JSONB`, `UUID`, `INTERVAL`, `SERIAL`, …); anything else is
 passed through verbatim. See [configuration](../guides/configuration.md#type-overrides-data_type--modify_type)
 for more.
+
+---
+
+## Scenario 8 — Zero-setup `demo`, CI `diff`, PII-masked `.nano` `clone`, & `cutover` {#scenario-8}
+
+Try the complete pipeline without external databases, gate CI with standalone
+diff/repair SQL, generate safe developer subsets, or coordinate zero-downtime
+HeliosProxy cutovers:
+
+```bash
+# 1. Zero-setup SQLite SaaS -> assess/export/migrate/CDC/diff showcase (<15s):
+a2h demo
+a2h demo --target-dsn postgresql://postgres@127.0.0.1:5432/postgres --json
+
+# 2. Cross-DB CI diff + Markdown report + idempotent SQL repair:
+a2h diff -c config.toml --format markdown -o diff.md --emit-repair-sql repair.sql
+
+# 3. Referentially-intact, deterministically PII-masked .nano subset capsule:
+a2h clone -c config.toml --where orgs="tenant_id <= 5" \
+  --mask orders.customer_email=email --sample 25 --target-nano ./dev.nano
+
+# 4. Zero-downtime HeliosProxy write-hold cutover with automatic parity rollback:
+a2h cutover -c config.toml --extract cdc1 --sample 100
+```
 
 ---
 

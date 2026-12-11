@@ -23,12 +23,14 @@ specifics:
 ## Install
 
 ```bash
-pip install -e ".[oracle]"      # Oracle source + the psycopg (PG-wire) target
+pip install "any2heliosdb[oracle]"  # Oracle source + psycopg (PG-wire) target
+# Or try the zero-setup offline SaaS demo immediately with core deps only:
+a2h demo
 ```
 
-Extras: `.[mysql]`, `.[mssql]`, `.[all]`, `.[dev]`. The Oracle extra installs
-`oracledb`; the core install already has `psycopg[binary]`, `typer`, `rich`,
-`jinja2`, and the TOML libraries.
+Extras: `.[mysql]`, `.[mssql]`, `.[mcp]`, `.[all]`, `.[dev]`. The Oracle extra
+installs `oracledb`; the core install already includes `psycopg[binary]`,
+`sqlite3` (stdlib), `typer`, `rich`, `jinja2`, and the TOML libraries.
 
 ## Step 1 — `a2h doctor`
 
@@ -72,7 +74,7 @@ for both ends, runs a **smoke test**, and writes `config.toml`.
 $ a2h wizard
 Any2HeliosDB setup wizard
 Source database
-  dialect [oracle/mysql/postgresql/mssql] (oracle): oracle
+  dialect [oracle/mysql/postgresql/mssql/sqlite] (oracle): oracle
   host (127.0.0.1): 127.0.0.1
   port (1521): 1521
   user: hr
@@ -218,9 +220,9 @@ $ a2h extracts -c config.toml
 
 > CDC apply (`replicat`) is **validated on Stock PostgreSQL and HeliosDB-Nano
 > (`>= 3.58.5`, recommended `v5.0.1`)** (older Nano builds are refused with a
-> clear error). MySQL binlog and PostgreSQL logical decoding are also supported as
-> log-based sources. See [docs/cdc.md](../cdc.md) and the
-> [operations runbook](cdc-operations.md).
+> clear error). MySQL binlog, PostgreSQL logical decoding (`test_decoding`), and
+> SQLite snapshot-diff (`sqlite_diff`) are also supported as CDC capture sources.
+> See [docs/cdc.md](../cdc.md) and the [operations runbook](cdc-operations.md).
 
 ## `config.toml` reference
 
@@ -229,7 +231,7 @@ The wizard writes this; you can also edit it by hand. Full details and tuning in
 
 ```toml
 [source]
-dialect = "oracle"           # oracle | mysql | postgresql | mssql
+dialect = "oracle"           # oracle | mysql | postgresql | mssql | sqlite
 host = "127.0.0.1"
 port = 1521
 service_name = "XEPDB1"      # Oracle: service name (or use `sid`)

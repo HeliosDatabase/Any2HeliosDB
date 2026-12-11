@@ -56,6 +56,7 @@ failing the listing):
 | **PostgreSQL** | `bytes_behind` | WAL the slot still pins: slot `confirmed_flush_lsn` vs `pg_current_wal_lsn()`. A steadily climbing value means apply/capture is falling behind and the slot is holding WAL on the source disk. |
 | **MySQL** | `files_behind` + `bytes_behind` | Trailed binlog coordinate vs the server head. Byte offsets only compare within one binlog file, so across a rollover `files_behind` counts whole files between and `bytes_behind` is the head's offset in its own file. |
 | **Oracle** | `scn_behind` | Current SCN minus the capture watermark SCN. A coarse "how many SCNs since we last captured". |
+| **SQLite** | `pending_changes` | Count of live `I`/`U`/`D` row diffs relative to the persisted `sqlite_state.json` snapshot. |
 
 ```
 $ a2h extracts -c config.toml --lag
@@ -176,8 +177,8 @@ re-derives it). Two safety properties:
 - An already-absent slot is not an error (`dropped_slot=false`, entry removed
   cleanly).
 
-MySQL and Oracle have no server-side object to drop; `--drop` just removes the
-registry entry (and, with `--purge-trail`, the trail).
+MySQL, Oracle, and SQLite have no server-side replication slot to drop; `--drop`
+removes the registry entry (and, with `--purge-trail`, the trail dir and `sqlite_state.json`).
 
 ## Recovery cheatsheet
 
@@ -212,9 +213,9 @@ These are documented properties of the current spine, not bugs — design for th
   the FKs `DEFERRABLE INITIALLY DEFERRED`) or drop/disable the FK for the CDC window
   and re-validate. Targets that don't enforce FKs are unaffected. (Full detail:
   [FK ordering](../cdc.md#fk-ordering-per-source-transaction-atomic-apply).)
-- **Delete propagation is mode-aware.** Log-based sources (MySQL binlog,
-  PostgreSQL logical) carry explicit `D` events, so reconcile is **off** by
-  default. The Oracle **SCN-watermark** scan can't *see* deletes, so `replicat`
+- **Delete propagation is mode-aware.** Log-based and snapshot-diff sources
+  (MySQL binlog, PostgreSQL logical, SQLite `sqlite_diff`) carry explicit `D`
+  events, so reconcile is **off** by default. The Oracle **SCN-watermark** scan can't *see* deletes, so `replicat`
   reconciles them by a source/target key-set diff (**on** by default there) — an
   O(keys) pass. Override per run with `--reconcile-deletes` / `--no-deletes`, but
   forcing reconcile on for a log-based source can race a not-yet-applied key-move

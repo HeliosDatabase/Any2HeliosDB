@@ -6,8 +6,8 @@ This page documents every field, derived from
 [`config/model.py`](../../src/any2heliosdb/config/model.py) and
 [`config/store.py`](../../src/any2heliosdb/config/store.py).
 
-The file has up to seven tables: `[source]`, `[target]`, `[options]`, `[cdc]`,
-and the optional `[data_type]`, `[modify_type]`, and `[capability]`.
+The file has up to ten tables: `[source]`, `[target]`, `[options]`, `[cdc]`,
+`[proxy]`, `[llm]`, `[mask]`, and the optional `[data_type]`, `[modify_type]`, and `[capability]`.
 
 ## `[source]`
 
@@ -18,7 +18,7 @@ and the optional `[data_type]`, `[modify_type]`, and `[capability]`.
 | `port` | int | `1521` | Source port (Oracle 1521, MySQL 3306, PostgreSQL 5432, MSSQL 1433). |
 | `service_name` | string | — | **Oracle**: connect by service name (e.g. `XEPDB1`). |
 | `sid` | string | — | **Oracle**: connect by SID (alternative to `service_name`). |
-| `database` | string | — | **MySQL / PostgreSQL / MSSQL**: database name (used instead of `service_name`/`sid`). |
+| `database` | string | — | **MySQL / PostgreSQL / MSSQL**: database name; **SQLite**: file path, URI, or `:memory:` (used instead of `service_name`/`sid`). |
 | `user` | string | `""` | Login user. Needs read on the `ALL_*` views + `SELECT` on the schema's tables. |
 | `password_env` | string | — | **Recommended.** Name of the env var holding the password (resolved at runtime). |
 | `password` | string | — | Literal password — dev convenience only; keep empty in committed configs. |
@@ -154,12 +154,12 @@ types (`INTEGER`, `BIGINT`, `TEXT`, `BYTEA`, `TIMESTAMP`, `TIMESTAMPTZ`,
 `BOOLEAN`, `JSON`, `JSONB`, `UUID`, `INTERVAL`, `SERIAL`, `BIGSERIAL`, …). Anything
 else is passed through verbatim.
 
-## `[capability]` (informational)
+## `[capability]` (cached wizard probe)
 
-The wizard caches a subset of the smoke-test probe here (e.g. `target_edition`,
-`copy_from_stdin`, `enforces_check`, `enforces_fk`). It is **informational** — the
-real probe runs fresh at the start of every `migrate`, so a stale `[capability]`
-block never drives behavior. You can delete it safely.
+The wizard caches probe outputs here (e.g. `target_edition`, `copy_from_stdin`,
+`uuidv7`, `gen_random_uuid`, `enforces_check`, `enforces_fk`). Offline
+`assess` and `export` consult cached flags when no live target connection is
+opened, while `migrate` always runs a fresh probe against the live target.
 
 ## `[proxy]` (HeliosProxy v3.3.2 control plane)
 
@@ -172,6 +172,7 @@ Optional settings for sharded routing and zero-downtime `a2h cutover`:
 | `admin_token` | string | — | Dev literal token (redacted by MCP `list_config`). |
 | `hold_ms` | int | `5000` | Cutover write-hold duration passed to `/api/migration/cutover`. |
 | `max_lag_bytes` | int | `0` | Optional preflight CDC lag ceiling (`0` = no limit). |
+| `max_lag_seconds` | int | `0` | Optional preflight CDC time-lag ceiling in seconds (`0` = no limit). |
 | `invalidate_cache` | bool | `false` | Issue best-effort `POST /api/fleet/invalidate` after `migrate` / `replicat` / `cutover`. |
 | `sharded` | bool | — | Omit for automatic `EXPLAIN (HELIOS)` detection; set `true`/`false` to force. |
 
