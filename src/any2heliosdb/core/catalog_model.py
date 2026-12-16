@@ -13,7 +13,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Dict, List, Optional, Sequence as TypingSeq, Set
+from typing import Dict, List, Optional, Sequence as TypingSeq, Set, Tuple
 
 
 class DataTypeKind(str, Enum):
@@ -321,6 +321,10 @@ class Routine:
     body: str = ""
     language: str = "plpgsql"
     schema: Optional[str] = None
+    source_dialect: Optional[str] = None
+    oid: Optional[int] = None
+    signature: Optional[str] = None
+    returns_result_set: bool = False
 
 
 @dataclass
@@ -337,6 +341,25 @@ class Trigger:
 class UserType:
     name: str
     definition: str
+    schema: Optional[str] = None
+    kind: str = "custom"  # "enum" | "domain" | "composite" | "custom"
+    oid: Optional[int] = None
+
+
+@dataclass
+class Extension:
+    name: str
+    version: Optional[str] = None
+    schema: Optional[str] = None
+
+
+@dataclass
+class ScheduledEvent:
+    name: str
+    schedule: str
+    body: str = ""
+    cron_expr: Optional[str] = None
+    enabled: bool = True
     schema: Optional[str] = None
 
 
@@ -359,13 +382,16 @@ class Schema:
     name: str
     tables: List[Table] = field(default_factory=list)
     views: List[View] = field(default_factory=list)
-    mviews: List[View] = field(default_factory=list)  # materialized views (review-only)
+    mviews: List[View] = field(default_factory=list)  # materialized views
     sequences: List[Sequence] = field(default_factory=list)
     routines: List[Routine] = field(default_factory=list)
     triggers: List[Trigger] = field(default_factory=list)
     types: List[UserType] = field(default_factory=list)
     synonyms: List[Synonym] = field(default_factory=list)
     grants: List[Grant] = field(default_factory=list)
+    extensions: List[Extension] = field(default_factory=list)
+    events: List[ScheduledEvent] = field(default_factory=list)
+    dep_edges: List[Tuple[int, int]] = field(default_factory=list)
 
 
 def order_tables_by_fk(tables: TypingSeq[Table]) -> List[Table]:

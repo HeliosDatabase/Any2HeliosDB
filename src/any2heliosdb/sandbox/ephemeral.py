@@ -28,17 +28,52 @@ _RE_CREATE_TRIGGER = re.compile(
 )
 
 
+_RE_DELIM_DIRECTIVE = re.compile(r"^[ \t]*DELIMITER[ \t]+(\S+)[ \t]*(?:\r?\n|$)", re.IGNORECASE)
+_RE_COMPOUND_CREATE = re.compile(
+    r"^\s*CREATE\s+(?:OR\s+REPLACE\s+)?"
+    r"(?:DEFINER\s*=\s*(?:`[^`]+`|'[^']+'|\"[^\"]+\"|[A-Za-z0-9_.$]+)"
+    r"(?:\s*@\s*(?:`[^`]+`|'[^']+'|\"[^\"]+\"|[A-Za-z0-9_.%$]+))?\s+)?"
+    r"(?:PROCEDURE|FUNCTION|TRIGGER|EVENT)\b",
+    re.IGNORECASE,
+)
+
+
+def _next_word_after(sql: str, pos: int) -> str:
+    m = re.match(r"\s*([A-Za-z_][A-Za-z0-9_]*)", sql[pos:])
+    return m.group(1).upper() if m else ""
+
+
 def split_sql_statements(sql: str) -> List[str]:
-    """Split *sql* on top-level semicolons outside quotes, dollar-quotes, and comments."""
+    """Split *sql* on top-level delimiters outside quotes, dollar-quotes, comments,
+    and MySQL compound ``CREATE PROCEDURE|FUNCTION|TRIGGER|EVENT ... BEGIN ... END`` blocks.
+
+    Recognizes client-only ``DELIMITER <tok>`` directives (without emitting them),
+    backtick-quoted identifiers, and ``#`` single-line comments.
+    """
     out: List[str] = []
     buf: List[str] = []
     i = 0
     n = len(sql)
     in_sq = False
     in_dq = False
+    in_bq = False
     in_line_comment = False
     block_depth = 0
     dollar_tag: Optional[str] = None
+    active_delim = ";"
+    compound_create = False
+    compound_depth = 0
+    last_word = ""
+
+    def _flush() -> None:
+        nonlocal compound_create, compound_depth, last_word
+        stmt = "".join(buf).strip()
+        if stmt:
+            out.append(stmt)
+        buf.clear()
+        compound_create = False
+        compound_depth = 0
+        last_word = ""
 
     while i < n:
         ch = sql[i]
@@ -98,10 +133,36 @@ def split_sql_statements(sql: str) -> List[str]:
             i += 1
             continue
 
+        if in_bq:
+            buf.append(ch)
+            if ch == "`":
+                if nxt == "`":
+                    buf.append("`")
+                    i += 2
+                    continue
+                in_bq = False
+            i += 1
+            continue
+
+        # Client-side MySQL DELIMITER directive when starting a fresh statement/line
+        if not "".join(buf).strip():
+            m_del = _RE_DELIM_DIRECTIVE.match(sql[i:])
+            if m_del:
+                active_delim = m_del.group(1)
+                buf.clear()
+                i += m_del.end()
+                continue
+
         if ch == "-" and nxt == "-":
             in_line_comment = True
             buf.append("--")
             i += 2
+            continue
+
+        if ch == "#":
+            in_line_comment = True
+            buf.append("#")
+            i += 1
             continue
 
         if ch == "/" and nxt == "*":
@@ -122,6 +183,12 @@ def split_sql_statements(sql: str) -> List[str]:
             i += 1
             continue
 
+        if ch == "`":
+            in_bq = True
+            buf.append(ch)
+            i += 1
+            continue
+
         if ch == "$":
             m = re.match(r"^\$(?:[A-Za-z_][A-Za-z0-9_]*)?\$", sql[i:])
             if m:
@@ -130,20 +197,44 @@ def split_sql_statements(sql: str) -> List[str]:
                 i += len(dollar_tag)
                 continue
 
-        if ch == ";":
-            stmt = "".join(buf).strip()
-            if stmt:
-                out.append(stmt)
-            buf.clear()
-            i += 1
+        if active_delim != ";" and sql.startswith(active_delim, i):
+            _flush()
+            i += len(active_delim)
             continue
 
+        if ch.isalpha() or ch == "_":
+            m_w = re.match(r"[A-Za-z_][A-Za-z0-9_$]*", sql[i:])
+            word = m_w.group(0) if m_w else ch
+            up_word = word.upper()
+            buf.append(word)
+            i += len(word)
+            if active_delim == ";":
+                if not compound_create and up_word in ("PROCEDURE", "FUNCTION", "TRIGGER", "EVENT"):
+                    cur_txt = "".join(buf)
+                    if _RE_COMPOUND_CREATE.match(cur_txt):
+                        compound_create = True
+                if compound_create:
+                    if up_word in ("BEGIN", "CASE") and last_word != "END":
+                        compound_depth += 1
+                    elif up_word == "END":
+                        nw = _next_word_after(sql, i)
+                        if nw not in ("IF", "LOOP", "WHILE", "REPEAT"):
+                            compound_depth = max(0, compound_depth - 1)
+            last_word = up_word
+            continue
+
+        if active_delim == ";" and ch == ";":
+            if not compound_create or compound_depth == 0:
+                _flush()
+                i += 1
+                continue
+
+        if not ch.isspace():
+            last_word = ch
         buf.append(ch)
         i += 1
 
-    tail = "".join(buf).strip()
-    if tail:
-        out.append(tail)
+    _flush()
     return out
 
 
@@ -328,6 +419,7 @@ class EphemeralProceduralSandbox:
 
         if smoke_sql:
             switched_branch = False
+            is_call = smoke_sql.strip().upper().startswith("CALL ")
             try:
                 if self.mode == "nano_branch_hybrid":
                     self.target.execute("USE BRANCH {}".format(self.sandbox_id))
@@ -335,13 +427,19 @@ class EphemeralProceduralSandbox:
                 if self.target.capabilities.multi_statement_txn:
                     self.target.begin()
                     try:
-                        self.target.query(smoke_sql)
+                        if is_call:
+                            self.target.execute(smoke_sql)
+                        else:
+                            self.target.query(smoke_sql)
                     except Exception as exc:  # noqa: BLE001
                         self.target.rollback()
                         raise exc
                     self.target.rollback()
                 else:
-                    self.target.query(smoke_sql)
+                    if is_call:
+                        self.target.execute(smoke_sql)
+                    else:
+                        self.target.query(smoke_sql)
             except Exception as exc:  # noqa: BLE001
                 if switched_branch:
                     try:

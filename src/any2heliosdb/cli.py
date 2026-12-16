@@ -143,6 +143,7 @@ def assess(
     from .config.store import build_source_adapter, build_type_registry, load_config
     from .assess import render
     from .assess.report import build_report, cached_target_edition
+    from .core.export import _hydrate_caps
     from .plsql.procedural import build_procedural_gaps
 
     cfg = load_config(config)
@@ -151,14 +152,17 @@ def assess(
     src.connect()
     try:
         schema = src.introspect_schema(cfg.source.schema)
-        # Procedural/advanced objects (routines, triggers, mviews, partitions) are
-        # surfaced as gaps so the report counts + recommends them (`export` writes
-        # their source to a .review.sql).
+        ed = cached_target_edition(cfg)
+        caps = _hydrate_caps(cfg, None)
+        try:
+            gaps = build_procedural_gaps(schema, edition=ed, capabilities=caps)
+        except TypeError:
+            gaps = build_procedural_gaps(schema)
         report = build_report(
             schema,
             reg,
-            edition=cached_target_edition(cfg),
-            gap_report=build_procedural_gaps(schema),
+            edition=ed,
+            gap_report=gaps,
         )
         if sharding:
             from .assess.sharding import recommend_sharding
@@ -214,31 +218,45 @@ def export(
 ) -> None:
     """Export the source schema as HeliosDB DDL (tables, sequences, indexes, FKs, views)."""
     from .config.store import build_source_adapter, load_config
-    from .core.export import build_ddl
+    from .core.export import _hydrate_caps, build_ddl
 
     cfg = load_config(config)
+    caps = _hydrate_caps(cfg, None)
     src = build_source_adapter(cfg)
     src.connect()
     try:
         schema = src.introspect_schema(cfg.source.schema)
         # Same engine path the `export` MCP tool uses, so the CLI and an agent get
-        # byte-identical DDL (tables, sequences, indexes, views, FKs).
+        # byte-identical DDL.
         with open(output, "w") as f:
             f.write(build_ddl(cfg, schema))
-        console.print("wrote {} ({} tables, {} sequences, {} views)".format(
-            output, len(schema.tables), len(schema.sequences), len(schema.views)))
-        # Procedural/advanced objects are NOT auto-translated by default; emit their
-        # verbatim source to a .review.sql companion for manual porting or --ai-rewrite.
+        console.print("wrote {} ({} tables, {} sequences, {} views, {} types, {} extensions)".format(
+            output, len(schema.tables), len(schema.sequences), len(schema.views),
+            len(schema.types), len(schema.extensions)))
+        # Only objects NOT natively/deterministically replayable are written to .review.sql.
         from .plsql.procedural import render_review
-        review = render_review(schema)
+        try:
+            review = render_review(schema, capabilities=caps)
+        except TypeError:
+            review = render_review(schema)
+        base = output[:-4] if output.endswith(".sql") else output
         if review:
-            base = output[:-4] if output.endswith(".sql") else output
             review_path = base + ".review.sql"
             with open(review_path, "w") as rf:
                 rf.write(review)
             console.print(
                 "wrote {} ({} routines, {} triggers, {} materialized views — manual review)".format(
                     review_path, len(schema.routines), len(schema.triggers), len(schema.mviews)))
+        if getattr(schema, "events", None):
+            from .plsql.mysql_psm import render_events_cron_manifest
+
+            cron_txt = render_events_cron_manifest(schema.events, schema.name)
+            if cron_txt:
+                cron_path = base + ".events.cron"
+                with open(cron_path, "w") as cf:
+                    cf.write(cron_txt)
+                console.print("wrote {} ({} scheduled events)".format(
+                    cron_path, len(schema.events)))
         if proxy_config:
             from .assess.sharding import recommend_sharding, render_proxy_toml
 
@@ -267,9 +285,12 @@ def migrate(
     branch_ttl: str = typer.Option("1h", "--branch-ttl", help="Expiring branch lifetime (e.g. '30m', '1h') for --sandbox-branch."),
     drop_branch: bool = typer.Option(False, "--drop-branch/--keep-branch", help="Drop --sandbox-branch automatically when complete (default: keep until TTL)."),
     auto_drop: bool = typer.Option(False, "--auto-drop", hidden=True, help="Alias for --drop-branch."),
-    ai_rewrite: bool = typer.Option(False, "--ai-rewrite", help="Translate & sandbox-verify stored routines/triggers via [llm]."),
+    ai_rewrite: bool = typer.Option(False, "--ai-rewrite", help="Translate & sandbox-verify deferred stored routines/triggers via [llm]."),
+    verify_functional: bool = typer.Option(False, "--verify-functional", help="Run CoW ephemeral-branch functional equivalence checks after migration."),
 ) -> None:
     """Run a full schema+data migration end to end (the primary command)."""
+    from dataclasses import replace
+
     from .config.store import (build_source_adapter, build_target_driver,
                                build_type_registry, connect_both, load_config)
     from .core.loader import ResumeDriftError
@@ -308,6 +329,23 @@ def migrate(
                 _fail(str(e))
             console.print("[green]migrated[/green] {} tables, {} rows (load_mode={})".format(
                 stats.tables, stats.total_rows, stats.load_mode))
+            if (
+                stats.extensions or stats.types or stats.mviews
+                or stats.routines_applied or stats.routines_deferred
+                or stats.triggers_applied or stats.triggers_deferred
+            ):
+                console.print(
+                    "  [cyan]objects[/cyan]: extensions={} types={} mviews={} "
+                    "routines={}/{} triggers={}/{}".format(
+                        stats.extensions,
+                        stats.types,
+                        stats.mviews,
+                        stats.routines_applied,
+                        stats.routines_applied + stats.routines_deferred,
+                        stats.triggers_applied,
+                        stats.triggers_applied + stats.triggers_deferred,
+                    )
+                )
             if branch_info is not None:
                 console.print("  [cyan]sandbox_branch[/cyan]: {} (mode={}, expires_in={})".format(
                     branch_info.branch, branch_info.mode, branch_info.expires_in))
@@ -319,11 +357,16 @@ def migrate(
                 console.print("[red]error:[/red] {} chunk(s) failed to load — the target is "
                               "INCOMPLETE. Run `a2h status` then `a2h resume`.".format(stats.failed_chunks))
                 raise typer.Exit(code=1)
-            if ai_rewrite:
+            if ai_rewrite and (stats.deferred_routines or stats.deferred_triggers):
                 from .plsql.adapt import adapt_procedural_schema
 
                 schema_ir = src.introspect_schema(run_cfg.source.schema)
-                proc_rep = adapt_procedural_schema(run_cfg, schema_ir, reg, tgt)
+                deferred_ir = replace(
+                    schema_ir,
+                    routines=list(stats.deferred_routines),
+                    triggers=list(stats.deferred_triggers),
+                )
+                proc_rep = adapt_procedural_schema(run_cfg, deferred_ir, reg, tgt)
                 console.print(
                     "[cyan]ai-rewrite[/cyan]: {} verified, {} deferred (sandbox={})".format(
                         proc_rep.routines_verified,
@@ -337,6 +380,37 @@ def migrate(
                     with open(est_path, "w") as ef:
                         ef.write(proc_rep.estimation_markdown)
                     console.print("  wrote {}".format(est_path))
+            elif not ai_rewrite and (stats.deferred_routines or stats.deferred_triggers):
+                from .plsql.procedural import render_review
+
+                schema_ir = src.introspect_schema(run_cfg.source.schema)
+                deferred_ir = replace(
+                    schema_ir,
+                    routines=list(stats.deferred_routines),
+                    triggers=list(stats.deferred_triggers),
+                    mviews=[],
+                )
+                rev_txt = render_review(deferred_ir, capabilities=tgt.capabilities)
+                if rev_txt:
+                    os.makedirs(run_cfg.options.output_dir, exist_ok=True)
+                    rev_path = os.path.join(
+                        run_cfg.options.output_dir,
+                        "{}.review.sql".format(schema_ir.name or "migration"),
+                    )
+                    with open(rev_path, "w") as rf:
+                        rf.write(rev_txt)
+                    console.print("  wrote {}".format(rev_path))
+            if verify_functional:
+                from .validate.functional import run_test_functional
+                from .validate.util import effective_preserve_case
+
+                schema_ir = src.introspect_schema(run_cfg.source.schema)
+                fres = run_test_functional(
+                    schema_ir, tgt, effective_preserve_case(run_cfg, tgt)
+                )
+                _print_validation(fres)
+                if not fres.passed:
+                    raise typer.Exit(code=1)
             maybe_invalidate_proxy_cache(run_cfg)
         finally:
             src.close()
@@ -440,6 +514,42 @@ def test_index(config: str = CONFIG_OPT) -> None:
             _print_validation(res)
             failed = failed or not res.passed
         raise typer.Exit(1 if failed else 0)
+    finally:
+        src.close()
+        tgt.close()
+
+
+@app.command(name="test-functional")
+def test_functional(
+    config: str = CONFIG_OPT,
+    as_json: bool = typer.Option(False, "--json", help="Print machine-readable JSON output."),
+) -> None:
+    """TEST_FUNCTIONAL: verify extensions, views, routines, and triggers inside an ephemeral CoW branch."""
+    from .config.store import build_source_adapter, build_target_driver, connect_both, load_config
+    from .validate.functional import run_test_functional
+    from .validate.util import effective_preserve_case
+
+    cfg = load_config(config)
+    src = build_source_adapter(cfg)
+    tgt = build_target_driver(cfg)
+    connect_both(src, tgt)
+    try:
+        schema = src.introspect_schema(cfg.source.schema)
+        res = run_test_functional(schema, tgt, effective_preserve_case(cfg, tgt))
+        if as_json:
+            payload = {
+                "validation_type": res.validation_type.value,
+                "passed": bool(res.passed),
+                "errors": [
+                    {"severity": e.severity.value, "table": e.table, "message": e.message}
+                    for e in res.errors
+                ],
+                "metrics": dict(res.metrics),
+            }
+            typer.echo(json.dumps(payload, indent=2, default=str))
+        else:
+            _print_validation(res)
+        raise typer.Exit(0 if res.passed else 1)
     finally:
         src.close()
         tgt.close()

@@ -2,7 +2,7 @@
 
 `a2h` (alias `any2heliosdb`) is the single entry point — a modern, Python
 successor to Ora2Pg for migrating **Oracle / MySQL / PostgreSQL / SQL Server / SQLite**
-into **HeliosDB-Nano (`v5.0.1`)**, **HeliosProxy (`v3.3.2`)**, or **stock PostgreSQL (14–18)**. It is built
+into **HeliosDB-Nano (`v5.0.1–5.3`)**, **HeliosProxy (`v3.3.2`)**, or **stock PostgreSQL (14–18)**. It is built
 with Typer + Rich; run `a2h --help` or `a2h <command> --help` for the live
 signature of any command.
 
@@ -46,6 +46,7 @@ copy-pasteable end-to-end walkthroughs see the
 | `test-count` | TEST_COUNT: row counts on both sides. |
 | `test-data` | TEST_DATA: ordered, sampled row comparison + checksums. |
 | `test-index` | TEST_INDEX: target-side FK-index sanity (catches a stale/unbackfilled FK index). |
+| `test-functional` | TEST_FUNCTIONAL: CoW ephemeral-branch functional equivalence check (views, routines, triggers). |
 | `report` | Render the assessment report (alias of `assess`, with `-f text\|json\|html`). |
 | `extract` | Capture source changes into a named CDC trail. |
 | `replicat` | Apply a named trail to the target (idempotent). |
@@ -145,7 +146,7 @@ reaches the destination.
 
 | `driver` | Wire protocol | Targets | Status |
 |---|---|---|---|
-| `psycopg` | PostgreSQL | HeliosDB-Nano (`v5.0.1`) / Stock PostgreSQL (14–18) | **validated, default** — the tool translates the source dialect; text & binary `COPY` fast path when supported, else `INSERT`. |
+| `psycopg` | PostgreSQL | HeliosDB-Nano (`v5.0.1–5.3`) / Stock PostgreSQL (14–18) | **validated, default** — the tool translates the source dialect; text & binary `COPY` fast path when supported, else `INSERT`. |
 | `nano_embedded` | In-process FFI (`heliosdb-nano-embedded >= 5.0.1`) | Local `.nano` directory | **validated** embedded writer — batched `execute_many` + `flush`, zero TCP hop. |
 | `mysql` | MySQL (`PyMySQL`) | MySQL 8 server | **validated** heterogeneous / migrate-back sink — `INSERT … ON DUPLICATE KEY UPDATE`, no `COPY`. |
 | `native` | Oracle TNS (`oracledb`) | Experimental Oracle-wire listener | **experimental** — Oracle source only; selecting it with a non-Oracle source raises a config error. |
@@ -384,6 +385,7 @@ targets, chunks serialize automatically.
 | `--branch-ttl TTL` | `1h` | Branch expiration TTL for `--sandbox-branch`. |
 | `--drop-branch` / `--keep-branch` | `--keep-branch` | Drop `--sandbox-branch` on completion instead of waiting for TTL expiry (alias `--auto-drop`). |
 | `--ai-rewrite` | off | Translate and sandbox-verify stored routines/triggers via `[llm]`, writing `refactoring_estimation.md` for deferred objects. |
+| `--verify-functional` | off | Run `TEST_FUNCTIONAL` inside an isolated ephemeral CoW branch (or savepoint txn) after migration. |
 
 (Tuning — `parallelism`, `batch_size`, `prefer_copy`, `preserve_case`,
 `drop_existing`, `output_dir` — lives in the config's `[options]`, not as flags.
@@ -631,6 +633,25 @@ TEST_INDEX: PASS
 
 **Exit codes.** `0` if every FK-column probe agreed; `1` if any table had a
 mismatch (BLOCKER), so it gates CI alongside the other `test-*` checks.
+
+### `a2h test-functional`
+
+```bash
+a2h test-functional [-c config.toml]
+```
+
+**Purpose.** `TEST_FUNCTIONAL` — functional equivalence gate across migrated
+extensions, views, materialized views, stored routines, and triggers. Runs
+inside `CREATE EPHEMERAL DATABASE BRANCH` on HeliosDB-Nano `5.2+`/`5.3` (or a
+rolled-back transaction with savepoints on stock PostgreSQL) so `main` stays
+untouched.
+
+**Prints.** `TEST_FUNCTIONAL: PASS|FAIL`, findings, and metrics
+(`isolation_mode`, `extensions_checked`, `views_checked`, `routines_checked`,
+`routines_passed`, `domain_guards_reached`, `triggers_checked`,
+`triggers_fired`).
+
+**Exit codes.** `0` if passed (`0` BLOCKERs); `1` otherwise.
 
 ---
 

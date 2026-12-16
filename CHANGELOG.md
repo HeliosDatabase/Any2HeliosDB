@@ -3,6 +3,26 @@
 All notable changes to Any2HeliosDB are documented here. This project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [1.6.0] — 2026-12-16
+
+### Added
+- **HeliosDB-Nano `5.3` Capability Probes (`target/capability.py`, `target/base.py`, `target/nano_embedded.py`):**
+  - Added live probes for `pg18_extensions` + `available_extensions` (`pg_available_extensions` + scalar feature canaries for `pgcrypto`, `pg_trgm`, `postgis`), signature-keyed `plpgsql_overloads`, native `mysql_psm_native`, rollback-verified `transactional_ddl`, `ephemeral_branches` (`CREATE EPHEMERAL DATABASE BRANCH`), and `bulk_load_mode`.
+  - Synced probed capability caching cleanly through `a2h wizard` and offline `a2h export` (`build_ddl`).
+- **Wave 5C `SstFileWriter` Bulk `COPY` & Transactional DDL Pipeline (`core/orchestrator.py`, `emit/ddl.py`, `target/psycopg_driver.py`):**
+  - Reordered migration DDL to run secondary `CREATE INDEX`, `ADD FOREIGN KEY`, routines, views, materialized views, and triggers **after** bulk `COPY` data load (and deferred `ADD PRIMARY KEY` on Nano `5.3` when `alter_add_pk` and `bulk_load_mode` are supported) so large loads enter Nano `5.3`'s zero-index `SstFileWriter` path.
+  - Enabled autocommit fast-batch `COPY` in `PsycopgDriver.copy_rows()` for Nano `bulk_load_mode` sessions, and wrapped `transactional_ddl` schema phases with savepoint-safe execution.
+- **Native PostgreSQL Full-Graph Introspection & Replay (`sources/postgres/adapter.py`, `plsql/deps.py`, `typemap/defaults.py`):**
+  - Extracted `pg_extension`, `pg_type` (`ENUM`, `DOMAIN`, standalone `COMPOSITE`), `pg_matviews`, `pg_proc` routines (stock PG `pg_get_functiondef` + Nano `5.3` catalog fallback), `pg_trigger` triggers, and `pg_depend` OID edges while filtering out `deptype = 'e'` extension-owned objects.
+  - Preserved `USER-DEFINED` and `ARRAY` column types (with recursive `[]` mapping in `map_postgresql_type`), ordered routines via `pg_depend` OID + body dependency graph + `partition_routines_for_tables`, and quarantined same-name overload collisions cleanly when `plpgsql_overloads = false`.
+- **Native MySQL / MariaDB PSM, Trigger & Event Pipeline (`sources/mysql/adapter.py`, `plsql/mysql_psm.py`, `sandbox/ephemeral.py`):**
+  - Introspected `information_schema.ROUTINES`, `TRIGGERS`, and `EVENTS` via `SHOW CREATE`.
+  - Upgraded `split_sql_statements` with `DELIMITER`, `#` comment, backtick, and `BEGIN ... END` compound block depth tracking.
+  - Added deterministic `DEFINER=`/`DELIMITER` stripping, fallback PL/pgSQL transpilation (`transpile_mysql_psm_to_plpgsql`), and `CREATE EVENT` → `.events.cron` schedule manifest emission, reserving `--ai-rewrite` strictly for uncompiled/deferred objects (`SONAME`, `PREPARE ... FROM`, unbound PG-wire result-set procedures).
+- **Ephemeral CoW Branch Functional Equivalence Gate (`validate/functional.py`, `proxy/cutover.py`, `cli.py`, `mcp/tools.py`):**
+  - Added `run_test_functional` (`ValidationType.TEST_FUNCTIONAL`), `a2h test-functional`, `a2h migrate --verify-functional`, and MCP viewer tool `test_functional` to execute views, materialized views, non-null typed `SELECT fn(...)` / `CALL proc(...)` calls, and trigger DML checks inside `CREATE EPHEMERAL DATABASE BRANCH` (or savepoint-rolled-back txn on stock PG).
+  - Integrated `functional_passed` into `a2h cutover` (`run_cutover`), rolling back automatically on parity or functional regression.
+
 ## [1.5.0] — 2026-12-11
 
 ### Added

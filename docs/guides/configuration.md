@@ -220,7 +220,7 @@ empty (you'll get an auth failure). A literal `password` is only consulted when
 
 ```toml
 [target]
-driver = "psycopg"         # default, validated (HeliosDB-Nano v5.0.1 / Stock PG 14-18)
+driver = "psycopg"         # default, validated (HeliosDB-Nano v5.0.1-5.3 / Stock PG 14-18)
 # driver = "nano_embedded" # in-process HeliosDB-Nano .nano directory
 # driver = "mysql"         # validated, MySQL-wire migrate-back / heterogeneous sink
 # driver = "native"        # experimental, Oracle-wire
@@ -229,7 +229,7 @@ driver = "psycopg"         # default, validated (HeliosDB-Nano v5.0.1 / Stock PG
 | | `psycopg` | `nano_embedded` | `mysql` | `native` |
 |---|---|---|---|---|
 | Wire protocol | PostgreSQL | In-process FFI (`heliosdb-nano-embedded >= 5.0.1`) | MySQL (`PyMySQL`) | Oracle TNS (`oracledb`) |
-| Target | HeliosDB-Nano `v5.0.1` / stock PostgreSQL 14–18 | Local `.nano` RocksDB directory (`dbname`) | A MySQL 8 server | Experimental Oracle-wire listener |
+| Target | HeliosDB-Nano `v5.0.1–5.3` / stock PostgreSQL 14–18 | Local `.nano` RocksDB directory (`dbname`) | A MySQL 8 server | Experimental Oracle-wire listener |
 | Bulk load | Text & Binary `COPY` or INSERT | Batched `execute_many` + `flush` | `INSERT … ON DUPLICATE KEY UPDATE` — no COPY | Array INSERT — no COPY |
 | Identifiers | lowercased (unless `preserve_case`) | lowercased (unless `preserve_case`) | backtick-quoted | source (upper) case, quoted |
 | Dialect translation | **tool** translates source -> PG | **tool** translates source -> PG | **tool** translates -> MySQL | Oracle SQL passthrough |

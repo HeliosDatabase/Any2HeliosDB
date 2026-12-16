@@ -166,6 +166,13 @@ def _stats_to_dict(stats) -> Dict[str, Any]:
         "failed_chunks": failed,
         "warnings": list(stats.warnings),
         "incomplete": failed > 0,
+        "extensions": int(getattr(stats, "extensions", 0)),
+        "types": int(getattr(stats, "types", 0)),
+        "mviews": int(getattr(stats, "mviews", 0)),
+        "routines_applied": int(getattr(stats, "routines_applied", 0)),
+        "routines_deferred": int(getattr(stats, "routines_deferred", 0)),
+        "triggers_applied": int(getattr(stats, "triggers_applied", 0)),
+        "triggers_deferred": int(getattr(stats, "triggers_deferred", 0)),
     }
 
 
@@ -214,6 +221,7 @@ def _h_assess(args: Dict[str, Any]) -> Dict[str, Any]:
 
     from ..assess.report import build_report, cached_target_edition
     from ..config.store import build_source_adapter, build_type_registry
+    from ..core.export import _hydrate_caps
     from ..plsql.procedural import build_procedural_gaps
 
     cfg = _load_cfg(args)
@@ -221,14 +229,17 @@ def _h_assess(args: Dict[str, Any]) -> Dict[str, Any]:
     src.connect()
     try:
         schema = src.introspect_schema(cfg.source.schema)
-        # Mirror the CLI `assess`: surface procedural/advanced objects (routines,
-        # triggers, mviews, partitions) as gaps so agents get the same triage data
-        # the CLI prints — without this the MCP report always shows "gaps": [].
+        ed = cached_target_edition(cfg)
+        caps = _hydrate_caps(cfg, None)
+        try:
+            gaps = build_procedural_gaps(schema, edition=ed, capabilities=caps)
+        except TypeError:
+            gaps = build_procedural_gaps(schema)
         report = build_report(
             schema,
             build_type_registry(cfg),
-            edition=cached_target_edition(cfg),
-            gap_report=build_procedural_gaps(schema),
+            edition=ed,
+            gap_report=gaps,
         )
         if args.get("sharding"):
             from ..assess.sharding import recommend_sharding
@@ -419,24 +430,54 @@ def _h_test_index(args: Dict[str, Any]) -> Dict[str, Any]:
         tgt.close()
 
 
+def _h_test_functional(args: Dict[str, Any]) -> Dict[str, Any]:
+    from ..config.store import build_source_adapter, build_target_driver, connect_both
+    from ..validate.functional import run_test_functional
+    from ..validate.util import effective_preserve_case
+
+    cfg = _load_cfg(args)
+    src = build_source_adapter(cfg)
+    tgt = build_target_driver(cfg)
+    connect_both(src, tgt)
+    try:
+        schema = src.introspect_schema(cfg.source.schema)
+        res = run_test_functional(schema, tgt, effective_preserve_case(cfg, tgt))
+        return {"ok": res.passed, "result": _validation_to_dict(res)}
+    finally:
+        src.close()
+        tgt.close()
+
+
 def _h_export(args: Dict[str, Any]) -> Dict[str, Any]:
     """Render the source schema to target DDL and return the TEXT (never writes a
     server-side file — agents want the string). ``review_sql`` is the verbatim
     procedural source for manual porting, or null when there is nothing to review."""
     from ..config.store import build_source_adapter
-    from ..core.export import build_ddl
+    from ..core.export import _hydrate_caps, build_ddl
+    from ..plsql.mysql_psm import render_events_cron_manifest
     from ..plsql.procedural import render_review
 
     cfg = _load_cfg(args)
+    caps = _hydrate_caps(cfg, None)
     src = build_source_adapter(cfg)
     src.connect()
     try:
         schema = src.introspect_schema(cfg.source.schema)
-        review = render_review(schema)
+        try:
+            review = render_review(schema, capabilities=caps)
+        except TypeError:
+            review = render_review(schema)
+        events = getattr(schema, "events", ()) or ()
+        events_cron = (
+            render_events_cron_manifest(events, getattr(schema, "name", "") or "migration")
+            if events
+            else ""
+        )
         out: Dict[str, Any] = {
             "ok": True,
             "ddl": build_ddl(cfg, schema),
             "review_sql": review or None,
+            "events_cron": events_cron or None,
         }
         if args.get("proxy_config"):
             from ..assess.sharding import recommend_sharding, render_proxy_toml
@@ -576,16 +617,35 @@ def _h_migrate(args: Dict[str, Any]) -> Dict[str, Any]:
                     "expires_in": branch_info.expires_in,
                 }
             if args.get("ai_rewrite") and int(stats.failed_chunks) == 0:
+                from dataclasses import replace
+
                 from ..plsql.adapt import adapt_procedural_schema
 
+                def_r = list(getattr(stats, "deferred_routines", []) or [])
+                def_t = list(getattr(stats, "deferred_triggers", []) or [])
+                had_counts = any(
+                    getattr(stats, k, 0)
+                    for k in ("routines_applied", "routines_deferred", "triggers_applied", "triggers_deferred")
+                )
+                if def_r or def_t or not had_counts:
+                    schema_ir = src.introspect_schema(run_cfg.source.schema)
+                    if had_counts:
+                        schema_ir = replace(schema_ir, routines=def_r, triggers=def_t)
+                    proc_rep = adapt_procedural_schema(run_cfg, schema_ir, reg, tgt)
+                    out["ai_procedural"] = {
+                        "sandbox_mode": proc_rep.sandbox_mode,
+                        "routines_verified": proc_rep.routines_verified,
+                        "routines_deferred": proc_rep.routines_deferred,
+                        "estimation_markdown": proc_rep.estimation_markdown or None,
+                    }
+            if args.get("verify_functional") and int(stats.failed_chunks) == 0:
+                from ..validate.functional import run_test_functional
+                from ..validate.util import effective_preserve_case
+
                 schema_ir = src.introspect_schema(run_cfg.source.schema)
-                proc_rep = adapt_procedural_schema(run_cfg, schema_ir, reg, tgt)
-                out["ai_procedural"] = {
-                    "sandbox_mode": proc_rep.sandbox_mode,
-                    "routines_verified": proc_rep.routines_verified,
-                    "routines_deferred": proc_rep.routines_deferred,
-                    "estimation_markdown": proc_rep.estimation_markdown or None,
-                }
+                fres = run_test_functional(schema_ir, tgt, effective_preserve_case(run_cfg, tgt))
+                out["functional"] = _validation_to_dict(fres)
+                out["ok"] = bool(out["ok"] and fres.passed)
             maybe_invalidate_proxy_cache(run_cfg)
             return out
         finally:
@@ -714,7 +774,26 @@ def _h_wizard(args: Dict[str, Any]) -> Dict[str, Any]:
         report = smoke_test(cfg)
         cfg.capability = {
             k: v for k, v in report.items()
-            if k.startswith(("copy", "enforces", "target_edition"))
+            if k.startswith(
+                (
+                    "copy",
+                    "batch_",
+                    "enforces",
+                    "target_edition",
+                    "uuidv7",
+                    "gen_random_uuid",
+                    "database_branches",
+                    "ephemeral_branches",
+                    "json_table",
+                    "pg18_",
+                    "available_extensions",
+                    "plpgsql_overloads",
+                    "mysql_psm_",
+                    "transactional_ddl",
+                    "bulk_load_mode",
+                    "materialized_views",
+                )
+            )
         }
     except Any2HeliosError as e:
         smoke_ok = False
@@ -782,6 +861,10 @@ def build_catalog(profile: str = "full") -> "ToolRegistry":
                  "FK index).",
                  _h_test_index, properties=dict(cfg_props),
                  title="Validate FK indexes", read_only=True, destructive=False, idempotent=True))
+    reg.add(Tool("test_functional", Role.VIEWER,
+                 "TEST_FUNCTIONAL: verify extensions, views, routines, and triggers inside an ephemeral CoW branch.",
+                 _h_test_functional, properties=dict(cfg_props),
+                 title="Validate functional equivalence", read_only=True, destructive=False, idempotent=True))
     export_props = dict(cfg_props)
     export_props["proxy_config"] = {"type": "boolean", "description": "Also return a validated HeliosProxy proxy.toml string."}
     export_props["nodes"] = {"type": "array", "items": {"type": "string"}, "description": "Optional shard host:port list."}
@@ -832,7 +915,8 @@ def build_catalog(profile: str = "full") -> "ToolRegistry":
     migrate_props["sandbox_branch"] = {"type": "string", "description": "Rehearse inside an isolated HeliosDB CoW branch."}
     migrate_props["branch_ttl"] = {"type": "string", "description": "Branch lifetime (e.g. '1h')."}
     migrate_props["drop_branch"] = {"type": "boolean", "description": "Drop sandbox branch after migrate."}
-    migrate_props["ai_rewrite"] = {"type": "boolean", "description": "Translate & sandbox-verify procedural objects via [llm]."}
+    migrate_props["ai_rewrite"] = {"type": "boolean", "description": "Translate & sandbox-verify deferred procedural objects via [llm]."}
+    migrate_props["verify_functional"] = {"type": "boolean", "description": "Run CoW ephemeral-branch functional equivalence gate after migration."}
     reg.add(Tool("migrate", Role.OPERATOR,
                  "Run a full schema+data migration; returns structured stats.",
                  _h_migrate, properties=migrate_props,

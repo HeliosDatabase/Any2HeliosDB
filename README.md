@@ -9,9 +9,9 @@ referential cloning (`a2h clone` → `.nano`), per-table readiness & licensing s
 `mcp-name: io.github.HeliosDatabase/any2heliosdb`
 
 The CLI is **`a2h`**. Sources: **Oracle, MySQL, PostgreSQL, SQL Server, and SQLite**
-(stdlib `sqlite3`, zero extra deps). Primary runnable targets: **HeliosDB-Nano (`v5.0.1`)**
-over PostgreSQL wire (with streaming text + binary `COPY FROM STDIN`,
-`bulk_load_mode`, and CoW branches) or embedded `.nano` (`nano_embedded`),
+(stdlib `sqlite3`, zero extra deps). Primary runnable targets: **HeliosDB-Nano (`v5.0.1–5.3`)**
+over PostgreSQL wire (with Wave 5C `SstFileWriter` bulk `COPY`, streaming text + binary `COPY FROM STDIN`,
+`bulk_load_mode`, pure-Rust PG 18 extensions, unified PG/MySQL procedural execution, and CoW `EPHEMERAL` branches) or embedded `.nano` (`nano_embedded`),
 **HeliosProxy (`v3.3.2`)** sharded clusters, and **stock PostgreSQL 14–18** —
 plus a **MySQL 8** target for heterogeneous / migrate-back flows.
 
@@ -19,10 +19,11 @@ plus a **MySQL 8** target for heterogeneous / migrate-back flows.
 pip install any2heliosdb[oracle]   # add [mysql] / [mssql] / [mcp] / [all] as needed
 a2h demo                           # zero-setup <1s showcase on any machine
 a2h wizard                         # connect, smoke-test, write config.toml
-a2h migrate -c config.toml         # add --sandbox-branch <name> to rehearse safely
+a2h migrate -c config.toml --verify-functional  # add --sandbox-branch <name> to rehearse safely
 a2h monitor -c config.toml         # (optional, in another terminal) watch it live
+a2h test-functional -c config.toml # execute views/routines/triggers in EPHEMERAL branch isolation
 a2h diff -c config.toml --format markdown
-a2h cutover -c config.toml         # zero-downtime write-hold + parity-gated flip behind HeliosProxy
+a2h cutover -c config.toml         # zero-downtime write-hold + count/data/functional parity-gated flip
 ```
 
 ---
@@ -34,10 +35,12 @@ a2h cutover -c config.toml         # zero-downtime write-hold + parity-gated fli
 
 This is operational, not aspirational. At connect time a **capability probe**
 ([`target/capability.py`](src/any2heliosdb/target/capability.py)) asks the live
-server what it actually accepts — text & binary `COPY FROM STDIN`, `ON CONFLICT`,
-multi-row upserts, `RETURNING`, `MERGE`, `ALTER TABLE ... ADD PRIMARY KEY`,
-`uuidv7()`, `JSON_TABLE`, PL/pgSQL, CHECK/FK enforcement, and TTL branches — and
-the emitters translate *only* what this target cannot take, degrading gracefully
+server what it actually accepts — text & binary `COPY FROM STDIN`, `bulk_load_mode`,
+`pg_available_extensions` (validated via pure-Rust extension scalar canaries),
+signature-keyed `plpgsql_overloads`, native `mysql_psm_native`, `transactional_ddl`,
+`ON CONFLICT`, multi-row upserts, `RETURNING`, `MERGE`, `ALTER TABLE ... ADD PRIMARY KEY`,
+`uuidv7()`, `JSON_TABLE`, PL/pgSQL, materialized views, CHECK/FK enforcement, and TTL / `EPHEMERAL`
+branches — and the emitters translate *only* what this target cannot take, degrading gracefully
 for the rest. See [docs/heliosdb-compatibility.md](docs/heliosdb-compatibility.md).
 
 ---
@@ -129,7 +132,7 @@ heterogeneous "migrate-back" sinks (HeliosDB → MySQL) are already supported.
 
 ### Source dialect × runnable target matrix
 
-| Source | HeliosDB-Nano (`v5.0.1`) / HeliosProxy (`v3.3.2`) | Stock PostgreSQL (14–18) | MySQL 8 (migrate-back) |
+| Source | HeliosDB-Nano (`v5.0.1–5.3`) / HeliosProxy (`v3.3.2`) | Stock PostgreSQL (14–18) | MySQL 8 (migrate-back) |
 |---|---|---|---|
 | **Oracle 21c** | `psycopg` ✅ · `nano_embedded` ✅ | `psycopg` ✅ | `mysql` ✅ |
 | **MySQL 8** | `psycopg` ✅ · `nano_embedded` ✅ | `psycopg` ✅ | — |
@@ -140,7 +143,7 @@ heterogeneous "migrate-back" sinks (HeliosDB → MySQL) are already supported.
 The primary PG-wire driver is **`psycopg`**, so `a2h` doubles as an
 `Oracle / MySQL / SQL Server → Stock PostgreSQL 14–18` migrator (see
 [migration/to-postgresql.md](docs/migration/to-postgresql.md)) alongside
-**HeliosDB-Nano `v5.0.1`** (`psycopg` PG-wire or `nano_embedded` in-process).
+**HeliosDB-Nano `v5.0.1–5.3`** (`psycopg` PG-wire or `nano_embedded` in-process).
 **PostgreSQL** as a *source* is validated against real PostgreSQL (Pagila — 65k
 rows, `timestamptz`, arrays, composite PKs, declarative partitions).
 
@@ -160,11 +163,11 @@ snapshot-diff** (`sqlite_diff`); Oracle LogMiner and SQL Server CDC remain [road
 Minimum target floors (full details in
 [docs/heliosdb-compatibility.md](docs/heliosdb-compatibility.md)):
 
-- **HeliosDB-Nano** — **`v5.0.1`** recommended (adds text + binary `COPY FROM STDIN`,
-  `bulk_load_mode`, multi-row `ON CONFLICT`, compiled PL/pgSQL register VM,
-  `uuidv7()`, `JSON_TABLE`, `ALTER TABLE ... ADD PRIMARY KEY`, and TTL branches).
-  Historical floor for CDC `replicat` is `>= 3.58.5` (and `>= 3.60.7` for
-  concurrent write transactions).
+- **HeliosDB-Nano** — **`v5.3`** recommended for **Zero-Code-Rewrite PG & MySQL migrations**
+  (adds Wave 5 pure-Rust extensions `pgcrypto`/`uuid-ossp`/`pg_trgm`/`citext`/`hstore`/`ltree`/`vector`/`postgis`,
+  `SstFileWriter` bulk `COPY`, native MySQL PSM procedures/functions/inline triggers, `CREATE EPHEMERAL DATABASE BRANCH`,
+  and transactional DDL); **`v5.0.1`** floor supports text + binary `COPY`, `bulk_load_mode`, compiled PL/pgSQL,
+  `uuidv7()`, `JSON_TABLE`, and `ALTER TABLE ... ADD PRIMARY KEY` (CDC floor `>= 3.58.5`, concurrent writes `>= 3.60.7`).
 - **Stock PostgreSQL** — **14+** (validated on **16–18**).
 
 a2h discovers capabilities dynamically via the runtime probe — no edition flag
@@ -172,12 +175,12 @@ needed.
 
 ### Feature support per runnable target
 
-| Capability | HeliosDB-Nano (`v5.0.1`, `psycopg`) | HeliosDB-Nano (`nano_embedded`) | Stock PostgreSQL (14–18, `psycopg`) |
+| Capability | HeliosDB-Nano (`v5.0.1–5.3`, `psycopg`) | HeliosDB-Nano (`nano_embedded`) | Stock PostgreSQL (14–18, `psycopg`) |
 |---|---|---|---|
 | Schema DDL (tables, sequences, indexes, FKs, views) | ✅ | ✅ | ✅ |
 | Bulk load | ✅ Text & Binary `COPY` + `bulk_load_mode` | ✅ Batched `execute_many` + `flush` | ✅ Text & Binary `COPY` |
 | Parallel + resumable load | ✅ (concurrent writes enabled `>= 3.60.7`) | ✅ (serialized shared writer) | ✅ |
-| Validation (`test` / `test-count` / `test-data`) | ✅ | ✅ | ✅ |
+| Validation (`test` / `test-count` / `test-data` / `test-functional`) | ✅ | ✅ | ✅ |
 | CDC apply (`replicat`) | ✅ (batched multi-row `ON CONFLICT`, `>= 3.58.5`)¹ | ✅ | ✅ (batched multi-row `ON CONFLICT`) |
 
 ¹ The tool gates CDC apply to **Nano `>= 3.58.5`** and refuses older builds
@@ -200,7 +203,7 @@ a PostgreSQL-wire source adapter reads HeliosDB-Nano (or PostgreSQL) *out*, and 
 ## The target drivers
 
 - **`psycopg`** (default) — PostgreSQL wire via psycopg v3. Supports
-  **HeliosDB-Nano `v5.0.1`** (including OID-verified binary `COPY` and
+  **HeliosDB-Nano `v5.0.1–5.3`** (including OID-verified binary `COPY` and
   `bulk_load_mode`) and **Stock PostgreSQL 14–18**.
 - **`nano_embedded`** — in-process `heliosdb_nano.EmbeddedDatabase` driver
   writing directly to a local `.nano` RocksDB directory via `execute_many()` +
@@ -235,9 +238,8 @@ When targeting **HeliosProxy (`v3.3.2`)**, `a2h` auto-detects `[sharding]` via
   (plus composite [GitHub Action](.github/actions/any2heliosdb-diff/action.yml)).
 - **Referentially-intact PII-masked subsetting:** `a2h clone -c config.toml --where orgs="id <= 10" --mask users.email=email --target-nano ./dev.nano`.
 - **Application refactoring impact (`CodeKB-MCP` bridge):** `a2h app-impact -c config.toml -o impact.json`.
-- **Branch-sandboxed rehearsal & AI procedural rewrite:** `a2h migrate -c config.toml --sandbox-branch rehearsal_1`
-  (rehearses table + row loads cleanly in an expiring Nano CoW branch; branch-restricted parent DDL like `CREATE INDEX` / `ADD FOREIGN KEY` / `CREATE VIEW` emits non-fatal warnings),
-  and `a2h migrate --ai-rewrite` / `a2h assess --estimate-refactor` powered by `[llm]` (uses hybrid schema compile + CoW branch smoke verification on Nano `5.0`).
+- **Branch-sandboxed rehearsal, zero-rewrite PG/MySQL routines & CoW functional gate:** `a2h migrate -c config.toml --sandbox-branch rehearsal_1 --verify-functional`
+  replays PG extensions (`CREATE EXTENSION`), custom `ENUM`/`DOMAIN`/`COMPOSITE` types, dependent functions/procedures/triggers (`pg_depend`), and MySQL PSM routines/inline triggers (stripping `DEFINER`/`DELIMITER`, emitting `CREATE EVENT` to `.events.cron`), then executes real functional smoke calls & trigger DML checks inside `CREATE EPHEMERAL DATABASE BRANCH` — reserving `--ai-rewrite` strictly for deferred cross-dialect objects (`Oracle`, overloaded UDF collisions, `SONAME` plugins).
 
 ---
 
@@ -248,7 +250,7 @@ When targeting **HeliosProxy (`v3.3.2`)**, `a2h` auto-detects `[sharding]` via
 | [docs/](docs/README.md) | The full documentation index. |
 | [Getting started](docs/guides/getting-started.md) | Install, prerequisites, `doctor`, wizard, and end-to-end workflow. |
 | [Configuration](docs/guides/configuration.md) | Every `config.toml` field, env-var passwords, driver selection, tuning. |
-| [Oracle → HeliosDB-Nano](docs/migration/oracle-to-heliosdb-nano.md) | Oracle → HeliosDB-Nano (`v5.0.1`) PG-wire and embedded migration guide. |
+| [Oracle → HeliosDB-Nano](docs/migration/oracle-to-heliosdb-nano.md) | Oracle → HeliosDB-Nano (`v5.0.1–5.3`) PG-wire and embedded migration guide. |
 | [MySQL & SQL Server](docs/migration/mysql-and-mssql.md) | The MySQL and SQL Server source guides. |
 | [→ PostgreSQL](docs/migration/to-postgresql.md) | a2h as an Oracle/MySQL/SQL-Server → stock PostgreSQL migrator. |
 | [CDC](docs/cdc.md) | Extract → trail → Replicat, the verbs, v1 limits, v2 roadmap. |

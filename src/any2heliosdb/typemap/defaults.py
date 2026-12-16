@@ -169,7 +169,10 @@ def map_mssql_type(src: str) -> DataType:
 
 
 def map_postgresql_type(src: str) -> DataType:
-    u = src.upper().strip()
+    raw_src = src.strip()
+    if raw_src.endswith("[]"):
+        return DataType.array_of(map_postgresql_type(raw_src[:-2].strip()))
+    u = raw_src.upper()
     if u.startswith("VARCHAR") or u.startswith("CHARACTER VARYING"):
         if _params(u) is None:
             # Unbounded varchar (no declared length): leave length unset so the

@@ -24,6 +24,7 @@ class CutoverReport:
     cdc_drained: Optional[Dict[str, Any]] = None
     counts_passed: bool = False
     data_passed: bool = False
+    functional_passed: bool = True
     switchover_status: Dict[str, Any] = field(default_factory=dict)
     migration_status: Optional[Dict[str, Any]] = None
     errors: List[str] = field(default_factory=list)
@@ -32,11 +33,12 @@ class CutoverReport:
 def _check_parity(
     cfg: "ProjectConfig",
     sample_rows: int,
-) -> tuple[bool, bool, List[str]]:
-    """Run TEST_COUNT and (when sample_rows >= 0) TEST_DATA parity checks."""
+) -> tuple[bool, bool, bool, List[str]]:
+    """Run TEST_COUNT, TEST_DATA (when sample_rows >= 0), and TEST_FUNCTIONAL parity gates."""
     from ..config.store import build_source_adapter, build_target_driver, connect_both
     from ..validate.counts import run_test_count
     from ..validate.data import run_test_data
+    from ..validate.functional import run_test_functional
     from ..validate.util import effective_preserve_case
 
     errors: List[str] = []
@@ -70,10 +72,27 @@ def _check_parity(
                     errors.extend(
                         "TEST_DATA {}: {}".format(e.table, e.message) for e in res.errors
                     )
-        return counts_ok, data_ok, errors
+
+        func_res = run_test_functional(schema, tgt, pc)
+        functional_ok = bool(func_res.passed)
+        if not functional_ok:
+            errors.extend(
+                "TEST_FUNCTIONAL {}: {}".format(e.table, e.message) for e in func_res.errors
+            )
+
+        return counts_ok, data_ok, functional_ok, errors
     finally:
         src.close()
         tgt.close()
+
+
+def _unpack_parity(parity: tuple) -> tuple[bool, bool, bool, List[str]]:
+    """Accept both 4-tuple and legacy 3-tuple (test monkeypatch) parity returns."""
+    if len(parity) == 3:
+        counts_ok, data_ok, errs = parity
+        return bool(counts_ok), bool(data_ok), True, list(errs)
+    counts_ok, data_ok, functional_ok, errs = parity
+    return bool(counts_ok), bool(data_ok), bool(functional_ok), list(errs)
 
 
 def _extract_bytes_behind(lag: Optional[Dict[str, Any]]) -> Optional[int]:
@@ -154,11 +173,12 @@ def run_cutover(
                 return report
 
     if dry_run:
-        counts_ok, data_ok, errs = _check_parity(cfg, sample_rows)
+        counts_ok, data_ok, functional_ok, errs = _unpack_parity(_check_parity(cfg, sample_rows))
         report.counts_passed = counts_ok
         report.data_passed = data_ok
+        report.functional_passed = functional_ok
         report.errors.extend(errs)
-        report.ok = bool(counts_ok and data_ok)
+        report.ok = bool(counts_ok and data_ok and functional_ok)
         return report
 
     try:
@@ -172,12 +192,13 @@ def run_cutover(
             rep_res = run_replicat(cfg, extract_name)
             report.cdc_drained = {"extract": ext_res, "replicat": rep_res}
 
-        counts_ok, data_ok, errs = _check_parity(cfg, sample_rows)
+        counts_ok, data_ok, functional_ok, errs = _unpack_parity(_check_parity(cfg, sample_rows))
         report.counts_passed = counts_ok
         report.data_passed = data_ok
+        report.functional_passed = functional_ok
         report.errors.extend(errs)
 
-        if not (counts_ok and data_ok) and not force:
+        if not (counts_ok and data_ok and functional_ok) and not force:
             if mirror_mode:
                 client.rollback_cutover()
                 report.rolled_back = True

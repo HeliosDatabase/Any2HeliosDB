@@ -11,7 +11,7 @@ Forward-looking plans for Any2HeliosDB. Shipped work lives in the top-level
   hand-written deterministic PL/SQL→PL/pgSQL transpiler is treated as **obsolete in
   the AI era**.)
 
-> Current release: **v1.5.0** — Oracle / MySQL / SQL Server / PostgreSQL / SQLite → HeliosDB-Nano (`v5.0.1`),
+> Current release: **v1.6.0** — Oracle / MySQL / SQL Server / PostgreSQL / SQLite → HeliosDB-Nano (`v5.0.1–5.3`),
 > HeliosProxy (`v3.3.2`), embedded `.nano`, stock PostgreSQL (`14–18`), and MySQL 8 (migrate-back); includes
-> `demo`, `diff`, `clone`, `app-impact`, `cutover`, and opt-in `--ai-rewrite` procedural migration (see
-> [v2.0.0](v2.0.0.md) and [CHANGELOG.md](../../CHANGELOG.md)).
+> zero-rewrite PG/MySQL routine replay, `test-functional` CoW verification, `demo`, `diff`, `clone`, `app-impact`,
+> `cutover`, and opt-in `--ai-rewrite` fallback for deferred objects (see [v2.0.0](v2.0.0.md) and [CHANGELOG.md](../../CHANGELOG.md)).

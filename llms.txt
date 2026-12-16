@@ -1,9 +1,9 @@
 # Any2HeliosDB (`a2h`)
 
-> Modern, Apache-2.0, **Zero-JVM, Zero-Kafka** Python database migration toolkit (Ora2Pg successor) targeting **HeliosDB-Nano (`v5.0.1`)**, **stock PostgreSQL (`14–18`)**, and **MySQL 8** (migrate-back).
+> Modern, Apache-2.0, **Zero-JVM, Zero-Kafka** Python database migration toolkit (Ora2Pg successor) targeting **HeliosDB-Nano (`v5.0.1–5.3`)**, **stock PostgreSQL (`14–18`)**, and **MySQL 8** (migrate-back).
 
 ## Package & Entrypoints
-- Package: `any2heliosdb` (`v1.5.0`, Python >= 3.9, Apache-2.0)
+- Package: `any2heliosdb` (`v1.6.0`, Python >= 3.9, Apache-2.0)
 - CLI commands: `a2h`, `any2heliosdb`
 - Python extras:
   - core: `psycopg[binary]>=3.1`, `typer>=0.9`, `rich>=12`, `jinja2>=2.11`, `tomli-w>=1.0`
@@ -23,7 +23,7 @@
 - `sqlite`: SQLite 3 via Python stdlib `sqlite3` (zero extra dependencies), snapshot-diff CDC (`sqlite_diff`)
 
 ## Runnable Target Drivers (`[target].driver`)
-- `psycopg` (default): Targets **HeliosDB-Nano (`v5.0.1`)**, **HeliosProxy (`v3.3.2`)**, or **stock PostgreSQL (`14–18`)** over PG-wire; uses runtime capability probing (`copy_from_stdin`, `copy_binary`, `batch_upsert`, `alter_add_pk`, `uuidv7`, `json_table`, `multi_statement_txn`, `database_branches`, `via_proxy`, `proxy_sharded`, CHECK/FK enforcement). Supports OID-verified binary `COPY FROM STDIN`, Nano `bulk_load_mode` session GUCs, batched multi-row `ON CONFLICT` upserts, `/*helios:shard=all*/` deletes, and `CopySplit` / `reference_broadcast` Proxy routing.
+- `psycopg` (default): Targets **HeliosDB-Nano (`v5.0.1–5.3`)**, **HeliosProxy (`v3.3.2`)**, or **stock PostgreSQL (`14–18`)** over PG-wire; uses runtime capability probing (`copy_from_stdin`, `copy_binary`, `batch_upsert`, `alter_add_pk`, `uuidv7`, `json_table`, `multi_statement_txn`, `database_branches`, `ephemeral_branches`, `pg18_extensions`, `available_extensions`, `plpgsql_overloads`, `mysql_psm_native`, `transactional_ddl`, `bulk_load_mode`, `materialized_views`, `via_proxy`, `proxy_sharded`, CHECK/FK enforcement). Supports Wave 5C `SstFileWriter`-aligned post-data index/PK ordering, OID-verified binary `COPY FROM STDIN`, Nano `bulk_load_mode`, native PG extension/type/routine/trigger replay, native MySQL PSM/trigger replay, batched multi-row `ON CONFLICT` upserts, `/*helios:shard=all*/` deletes, and `CopySplit` / `reference_broadcast` Proxy routing.
 - `nano_embedded`: In-process writer into a local `.nano` RocksDB directory via `heliosdb_nano.EmbeddedDatabase` (`execute_many` + `flush`), zero TCP hop.
 - `mysql`: MySQL 8 migrate-back sink via `PyMySQL` (`INSERT ... ON DUPLICATE KEY UPDATE`).
 - `native`: Experimental Oracle-wire target via `oracledb`.
@@ -35,12 +35,12 @@
 - `a2h assess [-c config.toml] [-f text|json|html] [-o path] [--sharding] [--shards N] [--estimate-refactor] [--app-impact PATH]`: Read-only schema inventory, type provenance, weighted PL/SQL complexity cost, overall + per-table readiness %, enterprise licensing flags, sharding advisor, and HTML/JSON/text scorecard.
 - `a2h report [-c config.toml] [-f text|json|html] [-o path]`: Alias of `assess` with format and advisor selectors.
 - `a2h export [-c config.toml] [-o schema.sql] [--proxy-config proxy.toml] [--nodes ...] [--shards N]`: Emit ordered DDL (honoring cached `[capability]` flags) and optionally a validated HeliosProxy `[sharding]` config.
-- `a2h migrate [-c config.toml] [--sandbox-branch NAME] [--branch-ttl 1h] [--drop-branch|--keep-branch] [--ai-rewrite]` / `a2h load [-c config.toml]`: Execute schema + parallel/resumable PK-range chunk load, optionally inside an isolated CoW branch or with LLM-verified procedural translation.
+- `a2h migrate [-c config.toml] [--sandbox-branch NAME] [--branch-ttl 1h] [--drop-branch|--keep-branch] [--ai-rewrite] [--verify-functional]` / `a2h load [-c config.toml]`: Execute schema + parallel/resumable PK-range chunk load (deferring secondary indexes/PKs/triggers after bulk `COPY` for Nano 5.3 `SstFileWriter`), replay native PG/MySQL routines & triggers (reserving `--ai-rewrite` for deferred objects), emit `.events.cron` for MySQL events, and optionally verify in an isolated CoW branch.
 - `a2h clone -c config.toml [--target-nano PATH] [--where tbl=expr] [--limit N] [--sample-pct|--sample P] [--mask tbl.col=strat]`: Referentially-intact, deterministically PII-masked subsetting into `.nano` or PG/Nano targets.
 - `a2h diff -c config.toml [--sample 0] [-f text|json|markdown|junit] [--emit-repair-sql PATH]`: Cross-DB canonical parity diff and repair SQL generator (exits non-zero on drift).
 - `a2h app-impact -c config.toml [-o migration_impact.json]`: Emit identifier/type/idiom changes and ready-to-run `CodeKB-MCP` (`helios`) queries.
-- `a2h cutover -c config.toml [--extract NAME] [--sample 100] [--force] [--dry-run]`: Zero-downtime write-hold cutover behind HeliosProxy `/api/switchover` with parity-gated rollback.
+- `a2h cutover -c config.toml [--extract NAME] [--sample 100] [--force] [--dry-run]`: Zero-downtime write-hold cutover behind HeliosProxy `/api/switchover` gated on `TEST_COUNT`, `TEST_DATA`, and `TEST_FUNCTIONAL` parity with automatic rollback.
 - `a2h status [-c config.toml]` / `a2h resume [-c config.toml]` / `a2h monitor [-c config.toml]`: Inspect or resume interrupted loads with drift/salvage safety.
-- `a2h test` / `a2h test-count` / `a2h test-data` / `a2h test-index`: Structural, count, collation-stable SHA-256 row parity, and FK-index sanity validators.
+- `a2h test` / `a2h test-count` / `a2h test-data` / `a2h test-index` / `a2h test-functional`: Structural, count, collation-stable SHA-256 row parity, FK-index sanity, and `EPHEMERAL DATABASE BRANCH` CoW functional equivalence validators (also exposed as MCP `test_functional`).
 - `a2h extract NAME` / `a2h replicat NAME` / `a2h extracts`: GoldenGate-style durable trail CDC pipeline (`--refresh-tables`, `--drop`, `--purge-trail`, `--purge-applied`, `--lag`, `--reconcile-deletes/--no-deletes`).
 - `a2h mcp serve` / `a2h mcp auth`: MCP server (`2025-06-18` / `2025-03-26` / `2024-11-05`), Bearer-token RBAC (`viewer < operator < admin`), `--tool-profile full|compact`, loopback-by-default HTTP guard (`--allow-non-loopback` / `A2H_ALLOW_NON_LOOPBACK_HTTP=1`).

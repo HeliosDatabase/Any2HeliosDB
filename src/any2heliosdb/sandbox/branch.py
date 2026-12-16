@@ -42,7 +42,9 @@ def _use_proxy_branch_api(cfg: "ProjectConfig") -> bool:
     )
 
 
-def _create_nano_sql_branch(cfg: "ProjectConfig", branch: str, ttl: str) -> None:
+def _create_nano_sql_branch(
+    cfg: "ProjectConfig", branch: str, ttl: str, *, ephemeral: bool = False
+) -> None:
     from ..config.store import build_target_driver
 
     boot_cfg = replace(cfg, target=replace(cfg.target, branch=None))
@@ -53,6 +55,12 @@ def _create_nano_sql_branch(cfg: "ProjectConfig", branch: str, ttl: str) -> None
             tgt.execute("DROP DATABASE BRANCH IF EXISTS {}".format(branch))
         except Exception:  # noqa: BLE001 - best effort pre-clean
             pass
+        if ephemeral:
+            try:
+                tgt.execute("CREATE EPHEMERAL DATABASE BRANCH {} FROM main".format(branch))
+                return
+            except Exception:  # noqa: BLE001 - fall back to TTL branch on pre-5.2 Nano
+                pass
         tgt.execute(
             "CREATE DATABASE BRANCH {} FROM main WITH (expires_in = '{}', label = 'a2h_rehearsal')"
             .format(branch, ttl)
@@ -82,6 +90,7 @@ def sandbox_branch_session(
     branch_name: str,
     ttl: str = "1h",
     drop_branch: bool = False,
+    ephemeral: bool = False,
 ) -> Iterator[tuple["ProjectConfig", SandboxBranchInfo]]:
     """Create an isolated HeliosDB branch and yield a branch-bound :class:`ProjectConfig`.
 
@@ -124,9 +133,13 @@ def sandbox_branch_session(
                 )
             ) from exc
 
-    _create_nano_sql_branch(cfg, branch, valid_ttl)
+    _create_nano_sql_branch(cfg, branch, valid_ttl, ephemeral=ephemeral)
     branched_cfg = replace(cfg, target=replace(cfg.target, branch=branch))
-    info = SandboxBranchInfo(branch=branch, mode="nano_sql", expires_in=valid_ttl)
+    info = SandboxBranchInfo(
+        branch=branch,
+        mode="nano_ephemeral" if ephemeral else "nano_sql",
+        expires_in=valid_ttl,
+    )
     failed = False
     try:
         yield branched_cfg, info

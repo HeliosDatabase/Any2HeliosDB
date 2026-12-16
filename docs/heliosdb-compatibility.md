@@ -1,6 +1,6 @@
 # Target compatibility
 
-Any2HeliosDB targets **HeliosDB-Nano (`v5.0.1`)** and **stock PostgreSQL (14–18)**
+Any2HeliosDB targets **HeliosDB-Nano (`v5.0.1–5.3`)** and **stock PostgreSQL (14–18)**
 over the PostgreSQL wire protocol through the `psycopg` driver, or writes directly
 to an embedded `.nano` RocksDB store via `nano_embedded`. It also supports
 **MySQL 8** as a heterogeneous migrate-back sink.
@@ -9,7 +9,7 @@ to an embedded `.nano` RocksDB store via `nano_embedded`. It also supports
 
 | Target | Recommended version | Bulk load | Notes |
 |---|---|---|---|
-| **HeliosDB-Nano (PG-wire)** | **`v5.0.1`** *(CDC floor `≥ 3.58.5`, concurrent writes `≥ 3.60.7`)* | Text & Binary `COPY` + `bulk_load_mode` | Primary Apache target. `v5.0.1` adds text + binary `COPY FROM STDIN`, `SET bulk_load_mode = true`, multi-row `ON CONFLICT`, compiled PL/pgSQL register VM, `uuidv7()`, `JSON_TABLE`, `ALTER TABLE ... ADD PRIMARY KEY`, and TTL database branches. |
+| **HeliosDB-Nano (PG-wire)** | **`v5.0.1–5.3`** *(CDC floor `≥ 3.58.5`, concurrent writes `≥ 3.60.7`)* | Text & Binary `COPY` + `bulk_load_mode` | Primary Apache target. `v5.0.1` adds text + binary `COPY FROM STDIN`, `SET bulk_load_mode = true`, multi-row `ON CONFLICT`, compiled PL/pgSQL register VM, `uuidv7()`, `JSON_TABLE`, `ALTER TABLE ... ADD PRIMARY KEY`, and TTL database branches. `v5.3` adds pure-Rust Wave 5A extensions (`pgcrypto`, `uuid-ossp`, `citext`, `hstore`, `ltree`, `pg_trgm`, `unaccent`, `vector`), native PG/MySQL routine & trigger introspection, `CREATE EPHEMERAL DATABASE BRANCH`, and Wave 5C `SstFileWriter` bulk `COPY` (requiring deferred `ADD PRIMARY KEY` and secondary index creation after `COPY`). |
 | **HeliosProxy (`v3.3.2`)** | **`v3.3.2`** | `CopySplit` text `COPY` (sharded) / `INSERT` (reference broadcast) | Sharded routing across Nano/PG primaries (`EXPLAIN (HELIOS)` auto-detected, `/*helios:shard=all*/` deletes, `/api/switchover` + `/api/migration/cutover`, `/api/sharding/what_if`, `/api/fleet/invalidate`). |
 | **HeliosDB-Nano (`nano_embedded`)** | `heliosdb-nano-embedded ≥ 5.0.1` | Batched `execute_many` + `flush` | Zero-TCP in-process writer targeting a local `.nano` directory. |
 | **Stock PostgreSQL** | **14+** (validated **16–18**) | Text & Binary `COPY` | Reference PG-wire target; native sequences and full PL/pgSQL. |
@@ -31,7 +31,7 @@ and data loader adapt automatically.
 
 The practical consequences:
 
-- **One `migrate` works across HeliosDB-Nano `v5.0.1` and stock PostgreSQL 14–18**
+- **One `migrate` works across HeliosDB-Nano `v5.0.1–5.3` and stock PostgreSQL 14–18**
   without edition-specific flags.
 - **Fast binary COPY with safe OID fallback.** When the live probe detects
   `copy_binary = true`, `PsycopgDriver` inspects column wire OIDs (`SELECT ... LIMIT 0`)
@@ -52,12 +52,13 @@ The practical consequences:
 
 ## Feature support per runnable target
 
-| Capability | HeliosDB-Nano (`v5.0.1`, `psycopg`) | HeliosDB-Nano (`nano_embedded`) | Stock PostgreSQL (14–18, `psycopg`) |
+| Capability | HeliosDB-Nano (`v5.0.1–5.3`, `psycopg`) | HeliosDB-Nano (`nano_embedded`) | Stock PostgreSQL (14–18, `psycopg`) |
 |---|---|---|---|
-| Schema DDL (tables, indexes, FKs, views, sequences) | ✅ | ✅ | ✅ |
-| Bulk load | ✅ Text & Binary `COPY` + `bulk_load_mode` | ✅ Batched `execute_many` + `flush` | ✅ Text & Binary `COPY` |
+| Schema DDL (tables, indexes, FKs, views, sequences) | ✅ (with Wave 5C post-data PK & indexes) | ✅ | ✅ |
+| Extensions, PG/MySQL routines & triggers | ✅ (`v5.3` pure-Rust extensions, PG/MySQL routines, deterministic PSM→PL/pgSQL) | ✅ (probed & capability-gated) | ✅ |
+| Bulk load | ✅ Text & Binary `COPY` + `bulk_load_mode` (`SstFileWriter` on `5.3`) | ✅ Batched `execute_many` + `flush` | ✅ Text & Binary `COPY` |
 | Parallel + resumable load | ✅ (`>= 3.60.7`) | ✅ (serialized shared writer) | ✅ |
-| Validation (`test` / `test-count` / `test-data`) | ✅ | ✅ | ✅ |
+| Validation (`test` / `test-count` / `test-data` / `test-functional`) | ✅ | ✅ | ✅ |
 | CDC apply (`replicat`) | ✅ (batched upsert, `>= 3.58.5`) | ✅ | ✅ (batched upsert) |
 
 ## See also

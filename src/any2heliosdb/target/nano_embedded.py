@@ -304,6 +304,37 @@ class NanoEmbeddedDriver(TargetDriver):
         attempt("DROP TABLE IF EXISTS {}chld CASCADE".format(prefix))
         attempt("DROP TABLE IF EXISTS {}par CASCADE".format(prefix))
 
+        # Nano 5.3 feature surface probes on embedded database
+        try:
+            ext_rows = self.query("SELECT name FROM pg_available_extensions ORDER BY name")
+            exts = [str(r[0]).strip().lower() for r in ext_rows if r and isinstance(r[0], str) and r[0].strip()]
+        except Exception:  # noqa: BLE001
+            exts = []
+        if exts:
+            if not (attempt("SELECT similarity('helios', 'heliosdb')", fetch=True) and attempt("SELECT digest('a', 'sha256')", fetch=True)):
+                exts = [
+                    e for e in exts
+                    if e not in ("pgcrypto", "pg_trgm", "fuzzystrmatch", "unaccent", "hstore", "ltree", "intarray")
+                ]
+            if not (attempt("SELECT ST_AsText(ST_Point(0, 0))", fetch=True) or attempt("SELECT postgis_version()", fetch=True)):
+                exts = [e for e in exts if e not in ("postgis", "postgis_core")]
+        cm.available_extensions = exts
+        cm.pg18_extensions = bool({"pgcrypto", "pg_trgm", "uuid-ossp"} <= set(exts))
+
+        proc_m = prefix + "mpsm"
+        attempt("DROP PROCEDURE IF EXISTS {}".format(proc_m))
+        if attempt(
+            "CREATE PROCEDURE {}(IN x INT) DETERMINISTIC "
+            "BEGIN DECLARE y INT DEFAULT 0; SET y = x + 1; END".format(proc_m)
+        ):
+            cm.mysql_psm_native = attempt("CALL {}(1)".format(proc_m))
+        attempt("DROP PROCEDURE IF EXISTS {}".format(proc_m))
+
+        if attempt("SET bulk_load_mode = 'on'") or attempt("SET bulk_load_mode = true"):
+            cm.bulk_load_mode = True
+            if not attempt("RESET bulk_load_mode"):
+                attempt("SET bulk_load_mode = false")
+
         cm.accepts = {
             "version": cm.has_version_function,
             "gen_random_uuid": cm.gen_random_uuid,
@@ -321,6 +352,12 @@ class NanoEmbeddedDriver(TargetDriver):
             "plpgsql_control_flow": cm.plpgsql_control_flow,
             "materialized_views": cm.materialized_views,
             "database_branches": cm.database_branches,
+            "ephemeral_branches": cm.ephemeral_branches,
+            "pg18_extensions": cm.pg18_extensions,
+            "plpgsql_overloads": cm.plpgsql_overloads,
+            "mysql_psm_native": cm.mysql_psm_native,
+            "transactional_ddl": cm.transactional_ddl,
+            "bulk_load_mode": cm.bulk_load_mode,
             "enforces_check": cm.enforces_check,
             "enforces_fk": cm.enforces_fk,
         }

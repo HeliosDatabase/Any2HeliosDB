@@ -19,19 +19,28 @@ from __future__ import annotations
 
 import math
 import re
-from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Sequence, Set, Tuple
 
 from ...constants import SourceDialect
-from ...core.identifiers import quote_ident as _shared_quote_ident
+from ...core.identifiers import quote_ident as _shared_quote_ident, render_ident as _ident
 from ...core.catalog_model import (
     Column,
+    DataType,
+    DataTypeKind,
+    Extension,
     ForeignKey,
     Index,
     IndexColumn,
+    Parameter,
+    ParameterMode,
     PrimaryKey,
+    Routine,
+    RoutineKind,
     Schema,
     Sequence as SequenceModel,
     Table,
+    Trigger,
+    UserType,
     View,
 )
 from ...errors import IntrospectionError, SourceConnectionError
@@ -270,6 +279,9 @@ class PostgresAdapter(SourceAdapter):
             # their rows, so migrating both would duplicate the data. No-op on
             # HeliosDB (empty/absent pg_class -> the probe returns []).
             if names:
+                ext_rels = self._ext_owned_relations(ns)
+                if ext_rels:
+                    names = [n for n in names if n not in ext_rels]
                 parts = {r[0] for r in self._try_qall(
                     "SELECT c.relname FROM pg_catalog.pg_class c "
                     "JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace "
@@ -283,23 +295,87 @@ class PostgresAdapter(SourceAdapter):
             else:
                 tables = [self._table_lite(ns, n) for n in names]
             views = self._views(ns)
+            extensions = self._extensions()
+            user_types = self._user_types(ns)
+            mviews = self._mviews(ns)
+            routines = self._routines(ns)
+            triggers = self._triggers(ns)
+            dep_edges = self._dep_edges(ns)
         except Exception as e:  # noqa: BLE001
             raise IntrospectionError(
                 "PostgreSQL introspection failed for {}: {}".format(ns, e)) from e
-        return Schema(name=ns, tables=tables, sequences=self._sequences(ns), views=views)
+        return Schema(
+            name=ns,
+            tables=tables,
+            sequences=self._sequences(ns),
+            views=views,
+            mviews=mviews,
+            routines=routines,
+            triggers=triggers,
+            types=user_types,
+            extensions=extensions,
+            dep_edges=dep_edges,
+        )
+
+    def _ext_owned_relations(self, ns: str) -> Set[str]:
+        """Return relations in *ns* owned by an extension (``pg_depend.deptype = 'e'``)."""
+        rows = self._try_qall(
+            "SELECT c.relname FROM pg_catalog.pg_class c "
+            "JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace "
+            "JOIN pg_catalog.pg_depend d ON d.classid=1259 AND d.objid=c.oid "
+            "WHERE n.nspname=%s AND d.deptype='e'", ns)
+        return {str(r[0]) for r in rows if r and r[0]}
 
     # --- introspection via information_schema (PostgreSQL / HeliosDB-Full) ---
     def _table(self, ns: str, name: str) -> Table:
+        attr_rows = self._try_qall(
+            "SELECT a.attname, pg_catalog.format_type(a.atttypid, a.atttypmod) "
+            "FROM pg_catalog.pg_attribute a "
+            "JOIN pg_catalog.pg_class c ON c.oid=a.attrelid "
+            "JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace "
+            "WHERE n.nspname=%s AND c.relname=%s AND a.attnum>0 AND NOT a.attisdropped",
+            ns, name)
+        attr_types = {str(a): str(t) for a, t in attr_rows if a and t}
+
         cols: List[Column] = []
-        for (col, dtype, char_len, num_p, num_s, nullable, default) in self._qall(
+        pg_col_rows = self._try_qall(
             "SELECT column_name, data_type, character_maximum_length, "
             "numeric_precision, numeric_scale, is_nullable, column_default "
             "FROM information_schema.columns WHERE table_schema=%s AND table_name=%s "
-            "ORDER BY ordinal_position", ns, name):
-            src = _reconstruct_source_type(dtype, char_len, num_p, num_s)
-            cols.append(Column(
-                name=col, data_type=map_postgresql_type(src), nullable=(nullable == "YES"),
-                default=_clean_default(default), source_type=src))
+            "ORDER BY ordinal_position", ns, name)
+        if pg_col_rows:
+            for (col, dtype, char_len, num_p, num_s, nullable, default) in pg_col_rows:
+                raw_dt = str(dtype or "").upper().strip()
+                if raw_dt in ("USER-DEFINED", "ARRAY") and col in attr_types:
+                    src, resolved_dt = _resolve_pg_formatted_type(attr_types[col], ns)
+                else:
+                    src = _reconstruct_source_type(dtype, char_len, num_p, num_s)
+                    resolved_dt = map_postgresql_type(src)
+                cols.append(Column(
+                    name=col, data_type=resolved_dt, nullable=(nullable == "YES"),
+                    default=_clean_default(default), source_type=src))
+        else:
+            nano_col_rows = self._try_qall(
+                "SELECT column_name, data_type, udt_name, is_nullable, column_default "
+                "FROM information_schema.columns WHERE table_schema=%s AND table_name=%s "
+                "ORDER BY ordinal_position", ns, name)
+            if not nano_col_rows:
+                return self._table_lite(ns, name)
+            for (col, dtype, udt_name, nullable, default) in nano_col_rows:
+                if col in attr_types:
+                    src, resolved_dt = _resolve_pg_formatted_type(attr_types[col], ns)
+                else:
+                    dt_norm = _normalize_lite_type(str(dtype or udt_name or ""))
+                    resolved_dt = map_postgresql_type(dt_norm)
+                    if resolved_dt.kind == DataTypeKind.CUSTOM and udt_name:
+                        udt_norm = _normalize_lite_type(str(udt_name))
+                        udt_dt = map_postgresql_type(udt_norm)
+                        if udt_dt.kind != DataTypeKind.CUSTOM:
+                            dt_norm, resolved_dt = udt_norm, udt_dt
+                    src = dt_norm
+                cols.append(Column(
+                    name=col, data_type=resolved_dt, nullable=(nullable == "YES"),
+                    default=_clean_default(default), source_type=src))
 
         pk_cols = [r[0] for r in self._try_qall(
             "SELECT kcu.column_name FROM information_schema.table_constraints tc "
@@ -472,6 +548,7 @@ class PostgresAdapter(SourceAdapter):
 
     def _views(self, ns: str) -> List[View]:
         out: List[View] = []
+        ext_rels = self._ext_owned_relations(ns)
         rows = self._try_qall(
             "SELECT table_name, view_definition FROM information_schema.views "
             "WHERE table_schema=%s ORDER BY table_name", ns)
@@ -482,10 +559,406 @@ class PostgresAdapter(SourceAdapter):
                 "JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace "
                 "WHERE n.nspname=%s AND c.relkind='v' ORDER BY c.relname", ns)
         for vname, vdef in rows:
+            if vname in ext_rels:
+                continue
             body = str(vdef or "").strip()
             if body:
                 out.append(View(name=vname, schema=ns, definition=body))
         return out
+
+    def _extensions(self) -> List[Extension]:
+        rows = self._try_qall(
+            "SELECT e.extname, e.extversion, n.nspname "
+            "FROM pg_catalog.pg_extension e "
+            "LEFT JOIN pg_catalog.pg_namespace n ON n.oid = e.extnamespace "
+            "WHERE e.extname <> 'plpgsql' ORDER BY e.extname")
+        return [
+            Extension(
+                name=str(name),
+                version=str(ver) if ver is not None else None,
+                schema=str(nsp) if nsp is not None else None,
+            )
+            for name, ver, nsp in rows
+            if name
+        ]
+
+    def _user_types(self, ns: str) -> List[UserType]:
+        out: List[UserType] = []
+        # 1) ENUMs
+        enum_rows = self._try_qall(
+            "SELECT t.oid, t.typname, e.enumlabel "
+            "FROM pg_catalog.pg_type t "
+            "JOIN pg_catalog.pg_namespace n ON n.oid = t.typnamespace "
+            "JOIN pg_catalog.pg_enum e ON e.enumtypid = t.oid "
+            "WHERE n.nspname = %s AND t.typtype = 'e' "
+            "AND NOT EXISTS ("
+            "  SELECT 1 FROM pg_catalog.pg_depend d "
+            "  WHERE d.classid = 1247 AND d.objid = t.oid AND d.deptype = 'e'"
+            ") "
+            "ORDER BY t.typname, e.enumsortorder", ns)
+        enums_by_name: Dict[str, Tuple[int, List[str]]] = {}
+        for oid, tname, label in enum_rows:
+            entry = enums_by_name.get(str(tname))
+            if entry is None:
+                entry = enums_by_name[str(tname)] = (int(oid), [])
+            entry[1].append(str(label))
+        for tname, (oid, labels) in enums_by_name.items():
+            lits = ", ".join("'{}'".format(lb.replace("'", "''")) for lb in labels)
+            defn = "CREATE TYPE {} AS ENUM ({});".format(_ident(tname), lits)
+            out.append(UserType(name=tname, definition=defn, schema=ns, kind="enum", oid=oid))
+
+        # 2) DOMAINs
+        dom_rows = self._try_qall(
+            "SELECT t.oid, t.typname, pg_catalog.format_type(t.typbasetype, t.typtypmod), "
+            "  t.typnotnull, pg_catalog.pg_get_expr(t.typdefaultbin, 0) "
+            "FROM pg_catalog.pg_type t "
+            "JOIN pg_catalog.pg_namespace n ON n.oid = t.typnamespace "
+            "WHERE n.nspname = %s AND t.typtype = 'd' "
+            "AND NOT EXISTS ("
+            "  SELECT 1 FROM pg_catalog.pg_depend d "
+            "  WHERE d.classid = 1247 AND d.objid = t.oid AND d.deptype = 'e'"
+            ") "
+            "ORDER BY t.typname", ns)
+        for oid, tname, base_fmt, notnull, dflt in dom_rows:
+            base_src, _ = _resolve_pg_formatted_type(str(base_fmt), ns)
+            parts = ["CREATE DOMAIN {} AS {}".format(_ident(str(tname)), base_src)]
+            if dflt:
+                parts.append("DEFAULT {}".format(dflt))
+            if notnull:
+                parts.append("NOT NULL")
+            con_rows = self._try_qall(
+                "SELECT con.conname, pg_catalog.pg_get_constraintdef(con.oid) "
+                "FROM pg_catalog.pg_constraint con WHERE con.contypid = %s ORDER BY con.conname",
+                int(oid))
+            for cname, cdef in con_rows:
+                if cdef:
+                    if cname:
+                        parts.append("CONSTRAINT {} {}".format(_ident(str(cname)), cdef))
+                    else:
+                        parts.append(str(cdef))
+            out.append(UserType(
+                name=str(tname), definition=" ".join(parts) + ";",
+                schema=ns, kind="domain", oid=int(oid),
+            ))
+
+        # 3) Standalone COMPOSITE types (relkind='c' ONLY so table rowtypes are excluded)
+        comp_rows = self._try_qall(
+            "SELECT t.oid, t.typname, a.attname, pg_catalog.format_type(a.atttypid, a.atttypmod) "
+            "FROM pg_catalog.pg_type t "
+            "JOIN pg_catalog.pg_namespace n ON n.oid = t.typnamespace "
+            "JOIN pg_catalog.pg_class c ON c.oid = t.typrelid AND c.relkind = 'c' "
+            "JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped "
+            "WHERE n.nspname = %s AND t.typtype = 'c' "
+            "AND NOT EXISTS ("
+            "  SELECT 1 FROM pg_catalog.pg_depend d "
+            "  WHERE d.classid = 1247 AND d.objid = t.oid AND d.deptype = 'e'"
+            ") "
+            "ORDER BY t.typname, a.attnum", ns)
+        comps_by_name: Dict[str, Tuple[int, List[str]]] = {}
+        for oid, tname, aname, afmt in comp_rows:
+            entry = comps_by_name.get(str(tname))
+            if entry is None:
+                entry = comps_by_name[str(tname)] = (int(oid), [])
+            asrc, _ = _resolve_pg_formatted_type(str(afmt), ns)
+            entry[1].append("{} {}".format(_ident(str(aname)), asrc))
+        for tname, (oid, cols) in comps_by_name.items():
+            defn = "CREATE TYPE {} AS ({});".format(_ident(tname), ", ".join(cols))
+            out.append(UserType(name=tname, definition=defn, schema=ns, kind="composite", oid=oid))
+        return out
+
+    def _mviews(self, ns: str) -> List[View]:
+        ext_rels = self._ext_owned_relations(ns)
+        rows = self._try_qall(
+            "SELECT matviewname, definition FROM pg_catalog.pg_matviews "
+            "WHERE schemaname = %s ORDER BY matviewname", ns)
+        out: List[View] = []
+        for mvname, mvdef in rows:
+            if mvname in ext_rels:
+                continue
+            body = str(mvdef or "").strip().rstrip(";")
+            if not body:
+                continue
+            if re.match(
+                r"^(?:Project|Filter|Aggregate|Join|TableScan|Sort|Limit|Projection|"
+                r"SubqueryAlias|Union|Distinct|Window|Values|EmptyRelation|LogicalPlan)\s*\{",
+                body,
+            ):
+                continue
+            out.append(View(name=str(mvname), schema=ns, definition=body, materialized=True))
+        return out
+
+    def _routines(self, ns: str) -> List[Routine]:
+        out: List[Routine] = []
+        # Strategy 1 — full stock PostgreSQL introspection via pg_get_functiondef.
+        rows = self._try_qall(
+            "SELECT p.oid, p.proname, p.prokind, l.lanname, "
+            "  pg_catalog.pg_get_function_arguments(p.oid), "
+            "  pg_catalog.pg_get_function_identity_arguments(p.oid), "
+            "  pg_catalog.pg_get_function_result(p.oid), "
+            "  pg_catalog.pg_get_functiondef(p.oid) "
+            "FROM pg_catalog.pg_proc p "
+            "JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace "
+            "JOIN pg_catalog.pg_language l ON l.oid = p.prolang "
+            "WHERE n.nspname = %s AND p.prokind IN ('f', 'p') "
+            "AND NOT EXISTS ("
+            "  SELECT 1 FROM pg_catalog.pg_depend d "
+            "  WHERE d.classid = 1255 AND d.objid = p.oid AND d.deptype = 'e'"
+            ") "
+            "ORDER BY p.proname, p.oid", ns)
+        if rows:
+            for oid, name, prokind, lanname, full_args, id_args, ret_str, fdef in rows:
+                kind = RoutineKind.PROCEDURE if str(prokind) == "p" else RoutineKind.FUNCTION
+                lang = str(lanname or "plpgsql").lower()
+                defn = _normalize_pg_routine_ddl(str(fdef or ""), ns)
+                params = _parse_pg_args(str(full_args or ""), ns)
+                ret_dt = None
+                if kind is RoutineKind.FUNCTION and ret_str:
+                    ret_clean = _strip_ns_prefix(str(ret_str).strip(), ns)
+                    if ret_clean.lower() == "trigger":
+                        ret_dt = DataType(DataTypeKind.CUSTOM, custom="trigger")
+                    elif ret_clean.lower() != "void":
+                        _, ret_dt = _resolve_pg_formatted_type(ret_clean, ns)
+                out.append(Routine(
+                    name=str(name),
+                    kind=kind,
+                    parameters=params,
+                    return_type=ret_dt,
+                    body=defn,
+                    language=lang,
+                    schema=ns,
+                    source_dialect=SourceDialect.POSTGRESQL.value,
+                    oid=int(oid),
+                    signature="{}({})".format(name, id_args or ""),
+                ))
+            return out
+
+        # Strategy 2 — HeliosDB-Nano / minimal pg_proc surface without pg_get_functiondef.
+        nano_rows = self._try_qall(
+            "SELECT p.oid, p.proname, p.prokind, p.prolang, p.prorettype, p.prosrc, p.proargtypes "
+            "FROM pg_catalog.pg_proc p "
+            "JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace "
+            "WHERE n.nspname = %s AND p.prokind IN ('f', 'p') "
+            "ORDER BY p.proname, p.oid", ns)
+        if not nano_rows:
+            nano_rows = [
+                (*row, "")
+                for row in self._try_qall(
+                    "SELECT p.oid, p.proname, p.prokind, p.prolang, p.prorettype, p.prosrc "
+                    "FROM pg_catalog.pg_proc p "
+                    "JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace "
+                    "WHERE n.nspname = %s AND p.prokind IN ('f', 'p') "
+                    "ORDER BY p.proname, p.oid", ns)
+            ]
+        if not nano_rows:
+            return out
+
+        type_map: Dict[int, str] = {}
+        for toid, tname in self._try_qall("SELECT oid, typname FROM pg_catalog.pg_type"):
+            if toid is not None and tname:
+                type_map[int(toid)] = str(tname)
+
+        params_by_routine: Dict[str, List[Tuple[str, str, str]]] = {}
+        for rname, pmode, pname, dtype in self._try_qall(
+            "SELECT r.routine_name, p.parameter_mode, p.parameter_name, p.data_type "
+            "FROM information_schema.routines r "
+            "LEFT JOIN information_schema.parameters p "
+            "  ON p.specific_schema = r.specific_schema AND p.specific_name = r.specific_name "
+            "WHERE r.routine_schema = %s ORDER BY r.routine_name, p.ordinal_position", ns):
+            if rname and dtype:
+                params_by_routine.setdefault(str(rname).lower(), []).append(
+                    (str(pmode or "IN"), str(pname or ""), str(dtype))
+                )
+
+        trigger_fn_names: Set[str] = set()
+        for (act_stmt,) in self._try_qall(
+            "SELECT action_statement FROM information_schema.triggers WHERE trigger_schema = %s", ns
+        ):
+            m = re.search(
+                r"\bEXECUTE\s+(?:FUNCTION|PROCEDURE)\s+(?:\"[^\"]+\"\.|[A-Za-z_][A-Za-z0-9_$]*\.)?\"?([A-Za-z_][A-Za-z0-9_$]*)\"?",
+                str(act_stmt or ""),
+                re.IGNORECASE,
+            )
+            if m:
+                trigger_fn_names.add(m.group(1).lower())
+
+        lang_map = {12: "internal", 13: "c", 14: "sql", 13577: "plpgsql"}
+        for row in nano_rows:
+            oid, name, prokind, prolang, prorettype, prosrc = row[:6]
+            proargtypes = row[6] if len(row) > 6 else ""
+            kind = RoutineKind.PROCEDURE if str(prokind) == "p" else RoutineKind.FUNCTION
+            lang = lang_map.get(int(prolang), "plpgsql") if isinstance(prolang, int) else "plpgsql"
+            raw_params = params_by_routine.get(str(name).lower(), [])
+            nano_params: List[Parameter] = []
+            arg_ddls: List[str] = []
+            id_parts: List[str] = []
+            if raw_params:
+                for pmode, pname, ptype in raw_params:
+                    pm = _param_mode(pmode)
+                    tsrc, tdt = _resolve_pg_formatted_type(ptype, ns)
+                    nano_params.append(Parameter(name=pname or "arg", data_type=tdt, mode=pm))
+                    mode_kw = "" if pm is ParameterMode.IN else (pm.value.upper() + " ")
+                    arg_ddls.append("{}{}{}".format(mode_kw, _ident(pname) + " " if pname else "", tsrc).strip())
+                    if pm is not ParameterMode.OUT:
+                        id_parts.append(tsrc)
+            else:
+                arg_spec: Optional[str] = None
+                show_kw = "PROCEDURE" if kind is RoutineKind.PROCEDURE else "FUNCTION"
+                show_rows = self._try_qall("SHOW CREATE {} {}".format(show_kw, _ident(str(name))))
+                if not show_rows:
+                    escaped_rname = str(name).replace("'", "''")
+                    srf_name = "hdb_show_create_procedure" if kind is RoutineKind.PROCEDURE else "hdb_show_create_function"
+                    show_rows = self._try_qall("SELECT * FROM {}('{}')".format(srf_name, escaped_rname))
+                if show_rows and len(show_rows[0]) >= 3 and show_rows[0][2]:
+                    arg_spec = _extract_create_routine_arg_spec(str(show_rows[0][2]))
+                if arg_spec is not None:
+                    for p in _parse_pg_args(arg_spec, ns):
+                        nano_params.append(p)
+                        tsrc = p.data_type.sql()
+                        mode_kw = "" if p.mode is ParameterMode.IN else (p.mode.value.upper() + " ")
+                        arg_ddls.append("{}{}{}".format(mode_kw, _ident(p.name) + " " if p.name else "", tsrc).strip())
+                        if p.mode is not ParameterMode.OUT:
+                            id_parts.append(tsrc)
+                elif str(proargtypes or "").strip():
+                    for idx, tok in enumerate(str(proargtypes).split()):
+                        try:
+                            ptname = type_map.get(int(tok), "text")
+                        except ValueError:
+                            ptname = "text"
+                        tsrc, tdt = _resolve_pg_formatted_type(ptname, ns)
+                        pname = "arg{}".format(idx + 1)
+                        nano_params.append(Parameter(name=pname, data_type=tdt, mode=ParameterMode.IN))
+                        arg_ddls.append("{} {}".format(_ident(pname), tsrc))
+                        id_parts.append(tsrc)
+            ret_oid = int(prorettype) if prorettype is not None else 2278
+            ret_name = type_map.get(ret_oid, "void" if ret_oid == 2278 else "text")
+            ret_dt = None
+            ret_clause = ""
+            if kind is RoutineKind.FUNCTION:
+                if ret_name.lower() == "void" and (
+                    str(name).lower() in trigger_fn_names
+                    or re.search(r"\bRETURN\s+(?:NEW|OLD)\b", str(prosrc or ""), re.IGNORECASE)
+                ):
+                    ret_name = "trigger"
+                ret_clause = " RETURNS {}".format(ret_name)
+                if ret_name.lower() == "trigger":
+                    ret_dt = DataType(DataTypeKind.CUSTOM, custom="trigger")
+                elif ret_name.lower() != "void":
+                    _, ret_dt = _resolve_pg_formatted_type(ret_name, ns)
+            kw = "PROCEDURE" if kind is RoutineKind.PROCEDURE else "FUNCTION"
+            ddl_txt = (
+                "CREATE OR REPLACE {kw} {name}({args}){ret} LANGUAGE {lang} "
+                "AS $_a2h_fn$\n{body}\n$_a2h_fn$;".format(
+                    kw=kw,
+                    name=_ident(str(name)),
+                    args=", ".join(arg_ddls),
+                    ret=ret_clause,
+                    lang=lang,
+                    body=str(prosrc or "").strip(),
+                )
+            )
+            out.append(Routine(
+                name=str(name),
+                kind=kind,
+                parameters=nano_params,
+                return_type=ret_dt,
+                body=ddl_txt,
+                language=lang,
+                schema=ns,
+                source_dialect=SourceDialect.POSTGRESQL.value,
+                oid=int(oid),
+                signature="{}({})".format(name, ", ".join(id_parts)),
+            ))
+        return out
+
+    def _triggers(self, ns: str) -> List[Trigger]:
+        out: List[Trigger] = []
+        # Strategy 1 — stock PostgreSQL pg_get_triggerdef.
+        rows = self._try_qall(
+            "SELECT t.tgname, c.relname, pg_catalog.pg_get_triggerdef(t.oid, true) "
+            "FROM pg_catalog.pg_trigger t "
+            "JOIN pg_catalog.pg_class c ON c.oid = t.tgrelid "
+            "JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
+            "WHERE n.nspname = %s AND NOT t.tgisinternal "
+            "AND NOT EXISTS ("
+            "  SELECT 1 FROM pg_catalog.pg_depend d "
+            "  WHERE d.classid = 2620 AND d.objid = t.oid AND d.deptype = 'e'"
+            ") "
+            "ORDER BY c.relname, t.tgname", ns)
+        if rows:
+            for tgname, tbl, tdef in rows:
+                defn = _normalize_pg_trigger_ddl(str(tdef or ""), ns)
+                if not defn:
+                    continue
+                timing, events = _parse_trigger_meta(defn)
+                out.append(Trigger(
+                    name=str(tgname),
+                    table=str(tbl),
+                    timing=timing,
+                    events=events,
+                    body=defn,
+                    schema=ns,
+                ))
+            return out
+
+        # Strategy 2 — HeliosDB-Nano / information_schema.triggers fallback.
+        is_rows = self._try_qall(
+            "SELECT trigger_name, event_object_table, action_timing, event_manipulation, "
+            "  action_orientation, action_condition, action_statement "
+            "FROM information_schema.triggers "
+            "WHERE trigger_schema = %s "
+            "ORDER BY event_object_table, trigger_name, event_manipulation", ns)
+        grouped: Dict[Tuple[str, str], Dict[str, Any]] = {}
+        for tgname, tbl, timing, ev, orient, cond, stmt in is_rows:
+            key = (str(tbl), str(tgname))
+            rec = grouped.get(key)
+            if rec is None:
+                rec = grouped[key] = {
+                    "timing": str(timing or "BEFORE").upper(),
+                    "events": [],
+                    "orient": str(orient or "ROW").upper(),
+                    "cond": str(cond).strip() if cond else "",
+                    "stmt": str(stmt or "").strip(),
+                }
+            ev_up = str(ev or "").upper()
+            if ev_up and ev_up not in rec["events"]:
+                rec["events"].append(ev_up)
+        for (tbl, tgname), rec in grouped.items():
+            when_clause = " WHEN ({})".format(rec["cond"]) if rec["cond"] else ""
+            stmt = _normalize_pg_trigger_ddl(rec["stmt"], ns)
+            defn = "CREATE TRIGGER {} {} {} ON {} FOR EACH {}{} {};".format(
+                _ident(tgname),
+                rec["timing"],
+                " OR ".join(rec["events"]) or "INSERT",
+                _ident(tbl),
+                rec["orient"],
+                when_clause,
+                stmt.rstrip(";"),
+            )
+            out.append(Trigger(
+                name=tgname,
+                table=tbl,
+                timing=rec["timing"],
+                events=rec["events"],
+                body=defn,
+                schema=ns,
+            ))
+        return out
+
+    def _dep_edges(self, ns: str) -> List[Tuple[int, int]]:
+        rows = self._try_qall(
+            "SELECT DISTINCT d.objid, d.refobjid "
+            "FROM pg_catalog.pg_depend d "
+            "JOIN pg_catalog.pg_proc p_caller ON p_caller.oid = d.objid AND d.classid = 1255 "
+            "JOIN pg_catalog.pg_namespace nc ON nc.oid = p_caller.pronamespace "
+            "JOIN pg_catalog.pg_proc p_callee ON p_callee.oid = d.refobjid AND d.refclassid = 1255 "
+            "JOIN pg_catalog.pg_namespace nr ON nr.oid = p_callee.pronamespace "
+            "WHERE nc.nspname = %s AND nr.nspname = %s "
+            "  AND d.deptype IN ('n', 'a') AND d.objid <> d.refobjid", ns, ns)
+        edges: List[Tuple[int, int]] = []
+        for c_oid, r_oid in rows:
+            if c_oid is not None and r_oid is not None:
+                edges.append((int(c_oid), int(r_oid)))
+        return edges
 
     def _sequences(self, ns: str) -> List[SequenceModel]:
         """Introspect sequences (incl. SERIAL/IDENTITY-owned) so the target can
@@ -514,11 +987,21 @@ class PostgresAdapter(SourceAdapter):
             inc_i = _as_int(inc) or 1
             start = _as_int(start_value) or 1
             # Resume at the next value the source would produce.
-            cur = self._q1("SELECT last_value, is_called FROM {}".format(quote_ident(name)))
+            cur_rows = self._try_qall(
+                "SELECT last_value, is_called FROM {}".format(quote_ident(name)))
+            cur = cur_rows[0] if cur_rows else None
             if cur and cur[0] is not None:
                 last = _as_int(cur[0])
                 if last is not None:
                     start = (last + inc_i) if bool(cur[1]) else last
+            elif not cur_rows:
+                lv_rows = self._try_qall(
+                    "SELECT last_value FROM pg_sequences "
+                    "WHERE schemaname=%s AND sequencename=%s", ns, name)
+                if lv_rows and lv_rows[0] and len(lv_rows[0]) == 1 and lv_rows[0][0] is not None:
+                    last = _as_int(lv_rows[0][0])
+                    if last is not None:
+                        start = last + inc_i
             out.append(SequenceModel(
                 name=name, start=start, increment=inc_i,
                 min_value=_as_int(minv), max_value=_as_int(maxv),
@@ -575,6 +1058,11 @@ class PostgresAdapter(SourceAdapter):
                     yield tuple(row)
 
 
+_FUNC_DEFAULT_RE = re.compile(
+    r'^(?:(?:"?[A-Za-z_][A-Za-z0-9_$]*"?\.)?)([A-Za-z_][A-Za-z0-9_$]*\s*\([^)]*\))$'
+)
+
+
 def _clean_default(raw: object) -> Optional[str]:
     if raw is None:
         return None
@@ -592,6 +1080,11 @@ def _clean_default(raw: object) -> Optional[str]:
         return _normalize_nextval(s)
     if up in ("CURRENT_TIMESTAMP", "NOW()"):
         return "CURRENT_TIMESTAMP"
+    if up in ("TRUE", "FALSE"):
+        return up.lower()
+    m_fn = _FUNC_DEFAULT_RE.match(s)
+    if m_fn and "::" not in s:
+        return m_fn.group(1)
     # Strip a type cast suffix Postgres adds to literals (e.g. 'x'::text, 1::integer).
     if "::" in s:
         s = s.split("::", 1)[0].strip()
@@ -660,11 +1153,284 @@ def _normalize_lite_type(dtype: str) -> str:
         # Lite does not carry precision/scale -> bare; never assume scale 0.
         return "NUMERIC"
     mapping = {
-        "smallint": "SMALLINT", "int": "INTEGER", "integer": "INTEGER", "bigint": "BIGINT",
-        "real": "REAL", "float": "REAL", "double": "DOUBLE PRECISION",
-        "doubleprecision": "DOUBLE PRECISION", "text": "TEXT", "bytea": "BYTEA",
+        "smallint": "SMALLINT", "int2": "SMALLINT", "int": "INTEGER", "int4": "INTEGER",
+        "integer": "INTEGER", "bigint": "BIGINT", "int8": "BIGINT",
+        "real": "REAL", "float": "REAL", "float4": "REAL", "double": "DOUBLE PRECISION",
+        "float8": "DOUBLE PRECISION", "doubleprecision": "DOUBLE PRECISION",
+        "text": "TEXT", "bytea": "BYTEA",
         "date": "DATE", "time": "TIME", "timestamp": "TIMESTAMP", "timestamptz": "TIMESTAMPTZ",
         "boolean": "BOOLEAN", "bool": "BOOLEAN", "json": "JSON", "jsonb": "JSONB",
         "uuid": "UUID", "interval": "INTERVAL",
     }
     return mapping.get(head, d.upper())
+
+
+def _strip_ns_prefix(expr: str, ns: str) -> str:
+    """Strip leading ``<ns>.`` or ``"<ns>".`` schema qualification when *ns* is non-empty."""
+    s = (expr or "").strip()
+    if not ns:
+        return s
+    pat = re.compile(r'^(?:"?' + re.escape(ns) + r'"?\.)', re.IGNORECASE)
+    return pat.sub("", s, count=1).strip()
+
+
+def _resolve_pg_formatted_type(fmt: str, ns: str) -> Tuple[str, DataType]:
+    """Normalize ``pg_catalog.format_type`` output while preserving custom/extension types & arrays."""
+    s = _strip_ns_prefix(fmt, ns)
+    dims = 0
+    while s.endswith("[]"):
+        s = s[:-2].strip()
+        s = _strip_ns_prefix(s, ns)
+        dims += 1
+    low = s.lower()
+    if low.startswith("character varying"):
+        base_src = "VARCHAR" + s[len("character varying"):].strip()
+    elif low.startswith("character("):
+        base_src = "CHAR" + s[len("character"):].strip()
+    elif low == "character":
+        base_src = "CHAR(1)"
+    elif low.startswith("timestamp with time zone"):
+        base_src = "TIMESTAMPTZ"
+    elif low.startswith("timestamp without time zone"):
+        base_src = "TIMESTAMP"
+    elif low.startswith("time with time zone") or low.startswith("time without time zone"):
+        base_src = "TIME"
+    elif low in (
+        "smallint", "int2", "integer", "int", "int4", "bigint", "int8",
+        "real", "float4", "double precision", "float8", "text", "bytea",
+        "date", "time", "timestamp", "timestamptz", "boolean", "bool",
+        "json", "jsonb", "uuid", "interval",
+    ) or low.startswith(("numeric", "decimal", "varchar", "char")):
+        base_src = s.upper()
+    else:
+        # Preserve exact/lowercase extension or custom type spelling (citext, vector(3), order_status)
+        base_src = s
+
+    src_full = base_src + ("[]" * dims)
+    dt = map_postgresql_type(base_src)
+    for _ in range(dims):
+        dt = DataType.array_of(dt)
+    return src_full, dt
+
+
+def _param_mode(raw: str) -> ParameterMode:
+    u = (raw or "").strip().upper()
+    if u == "OUT":
+        return ParameterMode.OUT
+    if u == "INOUT":
+        return ParameterMode.INOUT
+    return ParameterMode.IN
+
+
+def _extract_create_routine_arg_spec(create_sql: str) -> Optional[str]:
+    """Return the top-level ``(...)`` parameter list string from a CREATE FUNCTION/PROCEDURE DDL."""
+    text = create_sql or ""
+    m = re.search(
+        r"\b(?:FUNCTION|PROCEDURE)\s+(?:`[^`]+`|\"[^\"]+\"|[A-Za-z0-9_$.]+)\s*\(",
+        text,
+        re.IGNORECASE,
+    )
+    if not m:
+        return None
+    i = m.end()
+    n = len(text)
+    depth = 1
+    in_sq = False
+    in_dq = False
+    in_bt = False
+    while i < n:
+        ch = text[i]
+        if in_sq:
+            if ch == "'":
+                if i + 1 < n and text[i + 1] == "'":
+                    i += 2
+                    continue
+                in_sq = False
+            elif ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+        elif in_dq:
+            if ch == '"':
+                if i + 1 < n and text[i + 1] == '"':
+                    i += 2
+                    continue
+                in_dq = False
+        elif in_bt:
+            if ch == "`":
+                in_bt = False
+        else:
+            if ch == "'":
+                in_sq = True
+            elif ch == '"':
+                in_dq = True
+            elif ch == "`":
+                in_bt = True
+            elif ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0:
+                    return text[m.end():i]
+        i += 1
+    return None
+
+
+def _split_top_level_commas(text: str) -> List[str]:
+    parts: List[str] = []
+    buf: List[str] = []
+    depth = 0
+    in_sq = False
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if in_sq:
+            buf.append(ch)
+            if ch == "'":
+                if i + 1 < n and text[i + 1] == "'":
+                    buf.append("'")
+                    i += 2
+                    continue
+                in_sq = False
+            i += 1
+            continue
+        if ch == "'":
+            in_sq = True
+            buf.append(ch)
+        elif ch == "(":
+            depth += 1
+            buf.append(ch)
+        elif ch == ")" and depth > 0:
+            depth -= 1
+            buf.append(ch)
+        elif ch == "," and depth == 0:
+            piece = "".join(buf).strip()
+            if piece:
+                parts.append(piece)
+            buf.clear()
+            i += 1
+            continue
+        else:
+            buf.append(ch)
+        i += 1
+    tail = "".join(buf).strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+
+def _parse_pg_args(arg_spec: str, ns: str) -> List[Parameter]:
+    spec = (arg_spec or "").strip()
+    if not spec:
+        return []
+    out: List[Parameter] = []
+    multi_starts = (
+        "character varying", "double precision", "timestamp without",
+        "timestamp with", "time without", "time with", "bit varying",
+    )
+    for idx, raw_item in enumerate(_split_top_level_commas(spec)):
+        item = raw_item.strip()
+        default_val: Optional[str] = None
+        m_def = re.search(r"\s+(?:DEFAULT|=)\s+(.+)$", item, re.IGNORECASE)
+        if m_def:
+            default_val = m_def.group(1).strip()
+            item = item[:m_def.start()].strip()
+
+        mode = ParameterMode.IN
+        for kw, pmode in (
+            ("INOUT ", ParameterMode.INOUT),
+            ("OUT ", ParameterMode.OUT),
+            ("IN ", ParameterMode.IN),
+            ("VARIADIC ", ParameterMode.IN),
+        ):
+            if item.upper().startswith(kw):
+                mode = pmode
+                item = item[len(kw):].strip()
+                break
+
+        pname = "arg{}".format(idx + 1)
+        type_part = item
+        low_item = item.lower()
+        if not low_item.startswith(multi_starts):
+            if item.startswith('"'):
+                m_q = re.match(r'^"([^"]+)"\s+(.+)$', item)
+                if m_q:
+                    pname = m_q.group(1)
+                    type_part = m_q.group(2).strip()
+            elif item.startswith("`"):
+                m_bt = re.match(r"^`([^`]+)`\s+(.+)$", item)
+                if m_bt:
+                    pname = m_bt.group(1)
+                    type_part = m_bt.group(2).strip()
+            else:
+                tokens = item.split(None, 1)
+                if len(tokens) == 2:
+                    t0, rest = tokens[0], tokens[1].strip()
+                    multi_words = {
+                        "varying", "precision", "zone", "setof",
+                        "character", "timestamp", "time", "double", "bit",
+                    }
+                    # Only treat first word as param name when followed by an actual type token
+                    if rest and not rest.startswith("(") and "(" not in t0 and t0.lower() not in multi_words:
+                        pname = t0
+                        type_part = rest
+
+        _src, dt = _resolve_pg_formatted_type(type_part, ns)
+        out.append(Parameter(name=pname, data_type=dt, mode=mode, default=default_val))
+    return out
+
+
+def _normalize_pg_routine_ddl(ddl_sql: str, ns: str) -> str:
+    txt = (ddl_sql or "").strip()
+    if not txt:
+        return ""
+    if ns:
+        hdr_re = re.compile(
+            r'^(\s*CREATE\s+(?:OR\s+REPLACE\s+)?(?:FUNCTION|PROCEDURE)\s+)(?:"?'
+            + re.escape(ns)
+            + r'"?\.)',
+            re.IGNORECASE,
+        )
+        txt = hdr_re.sub(r"\1", txt, count=1)
+        ns_pat = re.compile(r'\b' + re.escape(ns) + r'\.', re.IGNORECASE)
+        txt = ns_pat.sub("", txt)
+    if not txt.endswith(";"):
+        txt += ";"
+    return txt
+
+
+def _normalize_pg_trigger_ddl(ddl_sql: str, ns: str) -> str:
+    txt = (ddl_sql or "").strip()
+    if not txt:
+        return ""
+    if ns:
+        txt = re.sub(
+            r'(\bON\s+)(?:"?' + re.escape(ns) + r'"?\.)',
+            r"\1",
+            txt,
+            flags=re.IGNORECASE,
+        )
+        txt = re.sub(
+            r'(\bEXECUTE\s+(?:FUNCTION|PROCEDURE)\s+)(?:"?' + re.escape(ns) + r'"?\.)',
+            r"\1",
+            txt,
+            flags=re.IGNORECASE,
+        )
+    if not txt.endswith(";"):
+        txt += ";"
+    return txt
+
+
+def _parse_trigger_meta(ddl_sql: str) -> Tuple[str, List[str]]:
+    up = (ddl_sql or "").upper()
+    timing = "BEFORE"
+    for cand in ("INSTEAD OF", "AFTER", "BEFORE"):
+        if " {} ".format(cand) in up:
+            timing = cand
+            break
+    events: List[str] = []
+    head = up.split(" ON ", 1)[0]
+    for ev in ("INSERT", "UPDATE", "DELETE", "TRUNCATE"):
+        if re.search(r"\b" + ev + r"\b", head):
+            events.append(ev)
+    return timing, events or ["INSERT"]

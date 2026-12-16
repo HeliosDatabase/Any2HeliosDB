@@ -25,6 +25,7 @@ class ValidationType(str, Enum):
     TEST_COUNT = "TEST_COUNT"
     TEST_DATA = "TEST_DATA"
     TEST_INDEX = "TEST_INDEX"
+    TEST_FUNCTIONAL = "TEST_FUNCTIONAL"
 
 
 @dataclass

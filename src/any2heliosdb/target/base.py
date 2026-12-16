@@ -103,6 +103,13 @@ class CapabilityMatrix:
     plpgsql_control_flow: bool = False
     materialized_views: bool = False
     database_branches: bool = False
+    pg18_extensions: bool = False
+    available_extensions: List[str] = field(default_factory=list)
+    plpgsql_overloads: bool = False
+    mysql_psm_native: bool = False
+    transactional_ddl: bool = False
+    ephemeral_branches: bool = False
+    bulk_load_mode: bool = False
     # Constraint enforcement (Lite historically parse-only)
     enforces_check: bool = False
     enforces_fk: bool = False

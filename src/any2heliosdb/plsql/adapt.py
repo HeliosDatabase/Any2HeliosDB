@@ -5,11 +5,12 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, List, Optional, Sequence
 
 from ..assess.estimation import AdaptationResult, build_estimation_review
-from ..core.catalog_model import ParameterMode, Routine, RoutineKind, Schema, Table
+from ..core.catalog_model import Routine, RoutineKind, Schema, Table, UserType
 from ..llm.backend import LLMBackend, build_llm_backend, extract_sql_block
 from ..sandbox.ephemeral import EphemeralProceduralSandbox, split_sql_statements
 from ..target.base import TargetDriver
 from ..typemap.registry import TypeRegistry
+from ..validate.functional import build_routine_smoke_sql
 from .cost import score_routine, to_person_days
 from .deps import order_procedural_objects
 
@@ -44,14 +45,23 @@ def _table_context_summary(tables: Sequence[Table], body: str, preserve_case: bo
     return "\n".join(hints[:12])
 
 
-def _smoke_query_for_routine(r: Routine, preserve_case: bool) -> Optional[str]:
-    if r.kind is not RoutineKind.FUNCTION:
-        return None
-    if any(p.mode in (ParameterMode.OUT, ParameterMode.INOUT) for p in r.parameters):
-        return None
-    name = r.name if preserve_case else r.name.lower()
-    args = ", ".join("NULL" for _ in r.parameters)
-    return "SELECT {}({})".format(name, args)
+def _smoke_query_for_routine(
+    r: Routine,
+    preserve_case: bool,
+    schema_types: Sequence[UserType] = (),
+) -> Optional[str]:
+    low_body = (r.body or "").lower()
+    use_non_null = (
+        r.kind is RoutineKind.PROCEDURE
+        or " strict" in low_body
+        or "returns null on null input" in low_body
+    )
+    return build_routine_smoke_sql(
+        r,
+        preserve_case,
+        schema_types=schema_types,
+        use_nulls=not use_non_null,
+    )
 
 
 def _build_prompt(
@@ -161,7 +171,7 @@ def adapt_procedural_schema(
             )
 
         for r in ordered_routines:
-            smoke = _smoke_query_for_routine(r, pc)
+            smoke = _smoke_query_for_routine(r, pc, schema.types)
             results.append(_process(r.kind.value, r.name, r.body, smoke))
         for tr in ordered_triggers:
             tr_src = (

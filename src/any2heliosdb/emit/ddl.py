@@ -20,6 +20,7 @@ from ..core.catalog_model import (
     ConstraintKind,
     DataType,
     DataTypeKind,
+    Extension,
     Index,
     Sequence,
     Table,
@@ -42,6 +43,7 @@ def render_create_table(
     registry: Optional[TypeRegistry] = None,
     preserve_case: bool = False,
     prefer_uuidv7: bool = False,
+    include_pk: bool = True,
 ) -> str:
     lines: List[str] = []
     for col in table.columns:
@@ -58,7 +60,7 @@ def render_create_table(
                 )
             )
         lines.append(piece)
-    if table.primary_key and table.primary_key.columns:
+    if include_pk and table.primary_key and table.primary_key.columns:
         pk = ", ".join(ident(c, preserve_case) for c in table.primary_key.columns)
         lines.append("    PRIMARY KEY ({})".format(pk))
     for c in table.constraints:
@@ -176,3 +178,23 @@ def render_drop_foreign_keys(table: Table, preserve_case: bool = False) -> List[
 
 def render_view(view: View, preserve_case: bool = False) -> str:
     return "CREATE VIEW {} AS {};".format(ident(view.name, preserve_case), view.definition.rstrip(";"))
+
+
+def render_materialized_view(view: View, preserve_case: bool = False) -> str:
+    return "CREATE MATERIALIZED VIEW {} AS {};".format(
+        ident(view.name, preserve_case), view.definition.rstrip(";")
+    )
+
+
+def render_primary_key(table: Table, preserve_case: bool = False) -> Optional[str]:
+    if not (table.primary_key and table.primary_key.columns):
+        return None
+    cols = ", ".join(ident(c, preserve_case) for c in table.primary_key.columns)
+    return "ALTER TABLE {} ADD PRIMARY KEY ({});".format(
+        ident(table.name, preserve_case), cols
+    )
+
+
+def render_extension(ext: Extension) -> str:
+    """Render ``CREATE EXTENSION`` without IF NOT EXISTS so unsupported extensions fail loudly."""
+    return 'CREATE EXTENSION "{}";'.format(ext.name.replace('"', '""'))

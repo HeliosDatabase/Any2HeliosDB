@@ -113,7 +113,7 @@ capability-probe behavior. In short:
 
 | Target | Minimum (Recommended) | Bulk load | CDC apply |
 |---|---|---|---|
-| **HeliosDB-Nano** | 3.58.5 (**`v5.0.1`** recommended) | Text & Binary `COPY` + `bulk_load_mode` (`v5.0.1`) | ✅ (`>= 3.58.5`) |
+| **HeliosDB-Nano** | 3.58.5 (**`v5.0.1–5.3`**; **`v5.3`** recommended) | Text & Binary `COPY` + `bulk_load_mode` (`v5.0.1+`, `SstFileWriter` on `v5.3`) | ✅ (`>= 3.58.5`) |
 | **Stock PostgreSQL** | 14+ (16–18 validated) | Text & Binary `COPY` | ✅ |
 
 On older Nano builds, a2h still degrades gracefully via the capability probe

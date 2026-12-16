@@ -73,3 +73,81 @@ jobs:
           path: dist/
       - name: Publish to PyPI
         uses: pypa/gh-action-pypi-publish@release/v1
+
+  mcp-registry:
+    name: Publish to Official MCP Registry
+    needs: publish
+    if: github.event_name == 'release'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Wait for PyPI package visibility
+        env:
+          TAG_VER: ${{ github.ref_name }}
+        run: |
+          VER="${TAG_VER#v}"
+          for _ in $(seq 1 18); do
+            STATUS=$(curl -s -o /dev/null -w '%{http_code}' "https://pypi.org/pypi/any2heliosdb/${VER}/json")
+            if [ "$STATUS" = "200" ]; then
+              echo "PyPI 200 OK for any2heliosdb ${VER}"
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "::warning::PyPI did not return 200 within 90s; attempting publish anyway"
+      - name: Install & validate mcp-publisher
+        run: |
+          curl -fsSL "https://github.com/modelcontextprotocol/registry/releases/download/v1.8.34/mcp-publisher_linux_amd64.tar.gz" \
+            -o mcp-publisher.tar.gz
+          tar -xzf mcp-publisher.tar.gz mcp-publisher
+          chmod +x mcp-publisher
+          ./mcp-publisher validate
+      - name: Authenticate & publish server.json
+        run: |
+          ./mcp-publisher login github-oidc
+          ./mcp-publisher publish
+
+  docker-image:
+    name: Docker image → ghcr.io
+    needs: build
+    if: github.event_name == 'release'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    env:
+      IMAGE: ghcr.io/heliosdatabase/any2heliosdb
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compute Docker image metadata
+        id: meta
+        env:
+          TAG_VER: ${{ github.ref_name }}
+        run: |
+          VERSION="${TAG_VER#v}"
+          MINOR="$(echo "$VERSION" | cut -d. -f1,2)"
+          TAGS="${IMAGE}:${VERSION},${IMAGE}:v${VERSION},${IMAGE}:${MINOR},${IMAGE}:latest"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tags=${TAGS}" >> "$GITHUB_OUTPUT"
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          provenance: false
+          tags: ${{ steps.meta.outputs.tags }}
+          build-args: VERSION=${{ steps.meta.outputs.version }}
+      - name: Smoke test pushed image
+        run: |
+          docker run --rm "${IMAGE}:${{ steps.meta.outputs.version }}" --version | grep -F "${{ steps.meta.outputs.version }}"

@@ -74,6 +74,8 @@ def schema_inventory(schema: Schema) -> Dict[str, object]:
         "indexes": total_indexes,
         "foreign_keys": total_foreign_keys,
         "types": len(schema.types),
+        "extensions": len(schema.extensions),
+        "events": len(schema.events),
     }
 
     return {

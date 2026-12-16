@@ -16,7 +16,7 @@ implements transactional DDL or temp tables.
 from __future__ import annotations
 
 import json
-from typing import TYPE_CHECKING, Tuple
+from typing import TYPE_CHECKING, FrozenSet, List, Tuple
 
 from ..constants import Edition
 from .base import CapabilityMatrix, detect_edition, supports_concurrent_writes
@@ -35,9 +35,25 @@ _OBJECTS = [
     ("table", _PREFIX + "mg"),
     ("table", _PREFIX + "chld"),  # child first (FK dependency)
     ("table", _PREFIX + "par"),
+    ("table", _PREFIX + "tddl"),
     ("matview", _PREFIX + "mv"),
     ("function", _PREFIX + "fn()"),
+    ("function", _PREFIX + "ov(int)"),
+    ("function", _PREFIX + "ov(int, text)"),
+    ("function", _PREFIX + "ov"),
+    ("procedure", _PREFIX + "mpsm"),
 ]
+
+_PG18_EXT_FEATURE_GATED: FrozenSet[str] = frozenset({
+    "pgcrypto",
+    "pg_trgm",
+    "fuzzystrmatch",
+    "unaccent",
+    "hstore",
+    "ltree",
+    "intarray",
+})
+_GEO_EXT_FEATURE_GATED: FrozenSet[str] = frozenset({"postgis", "postgis_core"})
 
 
 def _drop_all(conn: "psycopg.Connection") -> None:
@@ -45,6 +61,7 @@ def _drop_all(conn: "psycopg.Connection") -> None:
         "table": "DROP TABLE IF EXISTS {} CASCADE",
         "matview": "DROP MATERIALIZED VIEW IF EXISTS {}",
         "function": "DROP FUNCTION IF EXISTS {}",
+        "procedure": "DROP PROCEDURE IF EXISTS {}",
     }
     for kind, name in _OBJECTS:
         try:
@@ -105,6 +122,128 @@ def _probe_multi_statement_txn(conn: "psycopg.Connection") -> bool:
             with conn.cursor() as c:
                 c.execute("DROP TABLE IF EXISTS {}".format(tbl))
         except Exception:
+            pass
+        conn.autocommit = prev_autocommit
+
+
+def _probe_extensions(conn: "psycopg.Connection", edition: Edition) -> Tuple[bool, List[str]]:
+    """Query ``pg_available_extensions`` and verify Nano pure-Rust feature gates."""
+    exts: List[str] = []
+    seen = set()
+    try:
+        with conn.cursor() as c:
+            c.execute("SELECT name FROM pg_available_extensions ORDER BY name")
+            rows = c.fetchall()
+        for row in rows:
+            if row and isinstance(row[0], str):
+                name = row[0].strip().lower()
+                if name and name not in seen:
+                    seen.add(name)
+                    exts.append(name)
+    except Exception:  # noqa: BLE001
+        return False, []
+
+    if edition is Edition.NANO and exts:
+        def _scalar_ok(sql: str) -> bool:
+            try:
+                with conn.cursor() as c:
+                    c.execute(sql)
+                    c.fetchall()
+                return True
+            except Exception:  # noqa: BLE001
+                return False
+
+        if not (_scalar_ok("SELECT similarity('helios', 'heliosdb')") and _scalar_ok("SELECT digest('a', 'sha256')")):
+            exts = [e for e in exts if e not in _PG18_EXT_FEATURE_GATED]
+        if not (_scalar_ok("SELECT ST_AsText(ST_Point(0, 0))") or _scalar_ok("SELECT postgis_version()")):
+            exts = [e for e in exts if e not in _GEO_EXT_FEATURE_GATED]
+
+    has_pg18 = bool({"pgcrypto", "pg_trgm", "uuid-ossp"} <= set(exts))
+    return has_pg18, exts
+
+
+def _probe_plpgsql_overloads(conn: "psycopg.Connection", attempt) -> bool:
+    """Probe whether distinct parameter signatures of the same function name coexist."""
+    fn = _PREFIX + "ov"
+    for sig in ("{}(int)".format(fn), "{}(int, text)".format(fn), fn):
+        attempt("DROP FUNCTION IF EXISTS {}".format(sig))
+    try:
+        ok1 = attempt(
+            "CREATE FUNCTION {}(a int) RETURNS int LANGUAGE plpgsql AS "
+            "$$ BEGIN RETURN a + 1; END $$".format(fn)
+        )
+        ok2 = ok1 and attempt(
+            "CREATE FUNCTION {}(a int, b text) RETURNS int LANGUAGE plpgsql AS "
+            "$$ BEGIN RETURN a + 2; END $$".format(fn)
+        )
+        if not ok2:
+            return False
+        call1 = attempt("SELECT {}(1)".format(fn), fetch=True)
+        call2 = attempt("SELECT {}(1, 'x')".format(fn), fetch=True)
+        return bool(call1 and call2)
+    finally:
+        for sig in ("{}(int)".format(fn), "{}(int, text)".format(fn), fn):
+            attempt("DROP FUNCTION IF EXISTS {}".format(sig))
+
+
+def _probe_mysql_psm_native(attempt) -> bool:
+    """Probe whether the PG-wire target compiles & executes MySQL PSM syntax natively."""
+    proc = _PREFIX + "mpsm"
+    attempt("DROP PROCEDURE IF EXISTS {}".format(proc))
+    try:
+        created = attempt(
+            "CREATE PROCEDURE {}(IN x INT) DETERMINISTIC "
+            "BEGIN DECLARE y INT DEFAULT 0; SET y = x + 1; END".format(proc)
+        )
+        if not created:
+            return False
+        return bool(attempt("CALL {}(1)".format(proc)))
+    finally:
+        attempt("DROP PROCEDURE IF EXISTS {}".format(proc))
+
+
+def _probe_transactional_ddl(conn: "psycopg.Connection") -> bool:
+    """Live-probe whether CREATE TABLE rolls back atomically inside a transaction."""
+    if not (hasattr(conn, "commit") and hasattr(conn, "rollback")):
+        return False
+    tbl = _PREFIX + "tddl"
+    prev_autocommit = conn.autocommit
+    try:
+        conn.autocommit = True
+        with conn.cursor() as c:
+            c.execute("DROP TABLE IF EXISTS {}".format(tbl))
+        conn.autocommit = False
+        with conn.cursor() as c:
+            c.execute("CREATE TABLE {} (n int)".format(tbl))
+        conn.rollback()
+        conn.autocommit = True
+        try:
+            with conn.cursor() as c:
+                c.execute("SELECT count(*) FROM {}".format(tbl))
+                c.fetchall()
+            # Table survived ROLLBACK -> DDL is NOT transactional.
+            return False
+        except Exception:  # noqa: BLE001
+            pass
+        conn.autocommit = False
+        with conn.cursor() as c:
+            c.execute("CREATE TABLE {} (n int)".format(tbl))
+        conn.commit()
+        conn.autocommit = True
+        with conn.cursor() as c:
+            c.execute("SELECT count(*) FROM {}".format(tbl))
+            c.fetchall()
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+    finally:
+        try:
+            if not getattr(conn, "autocommit", True) and hasattr(conn, "rollback"):
+                conn.rollback()
+            conn.autocommit = True
+            with conn.cursor() as c:
+                c.execute("DROP TABLE IF EXISTS {}".format(tbl))
+        except Exception:  # noqa: BLE001
             pass
         conn.autocommit = prev_autocommit
 
@@ -248,7 +387,7 @@ def probe_capabilities(conn: "psycopg.Connection", banner: str) -> CapabilityMat
             cm.materialized_views = True
         attempt("DROP MATERIALIZED VIEW IF EXISTS {}mv".format(_PREFIX))
 
-        # Expiring Copy-on-Write Database Branches (Nano 5.0+)
+        # Expiring Copy-on-Write Database Branches (Nano 5.0+) and Ephemeral Branches (Nano 5.2+/5.3)
         if cm.edition is Edition.NANO:
             attempt("DROP DATABASE BRANCH IF EXISTS {}br".format(_PREFIX))
             try:
@@ -258,6 +397,23 @@ def probe_capabilities(conn: "psycopg.Connection", banner: str) -> CapabilityMat
                 )
             finally:
                 attempt("DROP DATABASE BRANCH IF EXISTS {}br".format(_PREFIX))
+            attempt("DROP DATABASE BRANCH IF EXISTS {}ebr".format(_PREFIX))
+            try:
+                cm.ephemeral_branches = attempt(
+                    "CREATE EPHEMERAL DATABASE BRANCH {}ebr FROM main".format(_PREFIX)
+                )
+            finally:
+                attempt("DROP DATABASE BRANCH IF EXISTS {}ebr".format(_PREFIX))
+
+        # Nano 5.3 pure-Rust extension registry, overloads, MySQL PSM, transactional DDL & bulk_load_mode
+        cm.pg18_extensions, cm.available_extensions = _probe_extensions(conn, cm.edition)
+        cm.plpgsql_overloads = _probe_plpgsql_overloads(conn, attempt)
+        cm.mysql_psm_native = _probe_mysql_psm_native(attempt)
+        cm.transactional_ddl = _probe_transactional_ddl(conn)
+        if attempt("SET bulk_load_mode = 'on'") or attempt("SET bulk_load_mode = true"):
+            cm.bulk_load_mode = True
+            if not attempt("RESET bulk_load_mode"):
+                attempt("SET bulk_load_mode = false")
 
         # Multi-statement transaction atomicity: the CDC replicat's per-source-txn
         # atomic apply gates on this. A rolled-back write MUST leave no row, and a
@@ -311,6 +467,12 @@ def probe_capabilities(conn: "psycopg.Connection", banner: str) -> CapabilityMat
         "plpgsql_control_flow": cm.plpgsql_control_flow,
         "materialized_views": cm.materialized_views,
         "database_branches": cm.database_branches,
+        "ephemeral_branches": cm.ephemeral_branches,
+        "pg18_extensions": cm.pg18_extensions,
+        "plpgsql_overloads": cm.plpgsql_overloads,
+        "mysql_psm_native": cm.mysql_psm_native,
+        "transactional_ddl": cm.transactional_ddl,
+        "bulk_load_mode": cm.bulk_load_mode,
         "enforces_check": cm.enforces_check,
         "enforces_fk": cm.enforces_fk,
         "via_proxy": cm.via_proxy,

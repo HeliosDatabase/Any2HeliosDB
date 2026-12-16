@@ -10,7 +10,7 @@ re-resolve with user overrides.
 from __future__ import annotations
 
 import re
-from typing import Any, Iterator, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
 
 from ...constants import SourceDialect
 from ...core.catalog_model import (
@@ -18,12 +18,23 @@ from ...core.catalog_model import (
     ForeignKey,
     Index,
     IndexColumn,
+    Parameter,
+    ParameterMode,
     PrimaryKey,
+    Routine,
+    RoutineKind,
+    ScheduledEvent,
     Schema,
     Table,
+    Trigger,
     View,
 )
 from ...errors import IntrospectionError, SourceConnectionError
+from ...plsql.mysql_psm import (
+    has_unbound_result_set,
+    mysql_schedule_to_cron,
+    strip_mysql_definer_and_delimiters,
+)
 from ...typemap.defaults import map_mysql_type
 from ..base import SourceAdapter, SourceDsn
 
@@ -108,6 +119,12 @@ class MySQLAdapter(SourceAdapter):
             cur.execute(sql, params)
             return list(cur.fetchall())
 
+    def _try_qall(self, sql: str, *params: object) -> List[Tuple]:
+        try:
+            return self._qall(sql, *params)
+        except Exception:  # noqa: BLE001
+            return []
+
     # --- metadata --------------------------------------------------------
     def server_version(self) -> str:
         row = self._q1("SELECT VERSION()")
@@ -133,9 +150,20 @@ class MySQLAdapter(SourceAdapter):
                 "SELECT TABLE_NAME FROM information_schema.TABLES "
                 "WHERE TABLE_SCHEMA=%s AND TABLE_TYPE='BASE TABLE' ORDER BY TABLE_NAME", db)]
             views = self._views(db)
+            routines = self._routines(db)
+            triggers = self._triggers(db)
+            events = self._events(db)
         except Exception as e:  # noqa: BLE001
             raise IntrospectionError("MySQL introspection failed for {}: {}".format(db, e)) from e
-        return Schema(name=db, tables=tables, sequences=[], views=views)
+        return Schema(
+            name=db,
+            tables=tables,
+            sequences=[],
+            views=views,
+            routines=routines,
+            triggers=triggers,
+            events=events,
+        )
 
     def _table(self, db: str, name: str) -> Table:
         cols: List[Column] = []
@@ -199,6 +227,136 @@ class MySQLAdapter(SourceAdapter):
             # backticks here is lossy and was emitting unquoted multi-word aliases.
             body = re.sub(r"`{}`\.".format(re.escape(db)), "", str(vdef))
             out.append(View(name=vname, definition=body))
+        return out
+
+    def _routines(self, db: str) -> List[Routine]:
+        rows = self._try_qall(
+            "SELECT ROUTINE_NAME, ROUTINE_TYPE, DTD_IDENTIFIER, ROUTINE_DEFINITION, "
+            "  IS_DETERMINISTIC, SQL_DATA_ACCESS "
+            "FROM information_schema.ROUTINES "
+            "WHERE ROUTINE_SCHEMA=%s ORDER BY ROUTINE_TYPE, ROUTINE_NAME", db)
+        if not rows:
+            return []
+
+        params_by_name: Dict[Tuple[str, str], List[Tuple[str, str, str]]] = {}
+        for rtype, rname, pmode, pname, dtd in self._try_qall(
+            "SELECT ROUTINE_TYPE, SPECIFIC_NAME, PARAMETER_MODE, PARAMETER_NAME, DTD_IDENTIFIER "
+            "FROM information_schema.PARAMETERS "
+            "WHERE SPECIFIC_SCHEMA=%s AND ORDINAL_POSITION > 0 "
+            "ORDER BY SPECIFIC_NAME, ORDINAL_POSITION", db):
+            key = (str(rtype or "").upper(), str(rname or "").lower())
+            params_by_name.setdefault(key, []).append(
+                (str(pmode or "IN").upper(), str(pname or ""), str(dtd or "TEXT"))
+            )
+
+        out: List[Routine] = []
+        for rname, rtype, ret_dtd, rdef, det, access in rows:
+            rtype_up = str(rtype or "PROCEDURE").upper()
+            kind = RoutineKind.FUNCTION if rtype_up == "FUNCTION" else RoutineKind.PROCEDURE
+            raw_params = params_by_name.get((rtype_up, str(rname).lower()), [])
+            params: List[Parameter] = []
+            arg_ddls: List[str] = []
+            for pmode, pname, ptype in raw_params:
+                pm = (
+                    ParameterMode.OUT
+                    if pmode == "OUT"
+                    else ParameterMode.INOUT
+                    if pmode == "INOUT"
+                    else ParameterMode.IN
+                )
+                params.append(Parameter(name=pname or "arg", data_type=map_mysql_type(ptype), mode=pm))
+                if kind is RoutineKind.PROCEDURE:
+                    arg_ddls.append("{} {} {}".format(pm.value.upper(), pname, ptype).strip())
+                else:
+                    arg_ddls.append("{} {}".format(pname, ptype).strip())
+
+            ret_dt = map_mysql_type(str(ret_dtd)) if (kind is RoutineKind.FUNCTION and ret_dtd) else None
+
+            full_ddl = ""
+            show_cmd = "SHOW CREATE {} {}".format(rtype_up, quote_mysql(db, str(rname)))
+            try:
+                show_row = self._q1(show_cmd)
+                if show_row and len(show_row) >= 3 and show_row[2]:
+                    full_ddl = str(show_row[2])
+            except Exception:  # noqa: BLE001
+                full_ddl = ""
+
+            if not full_ddl and rdef:
+                det_kw = "DETERMINISTIC " if str(det or "").upper() == "YES" else ""
+                acc_kw = "{} ".format(access) if access else ""
+                ret_clause = "RETURNS {} ".format(ret_dtd) if (kind is RoutineKind.FUNCTION and ret_dtd) else ""
+                full_ddl = "CREATE {} `{}`({}) {}{}{}{}".format(
+                    rtype_up,
+                    rname,
+                    ", ".join(arg_ddls),
+                    ret_clause,
+                    det_kw,
+                    acc_kw,
+                    str(rdef).strip(),
+                )
+
+            cleaned_ddl = strip_mysql_definer_and_delimiters(full_ddl, source_schema=db)
+            out.append(Routine(
+                name=str(rname),
+                kind=kind,
+                parameters=params,
+                return_type=ret_dt,
+                body=cleaned_ddl,
+                language="mysql_psm",
+                schema=db,
+                source_dialect=SourceDialect.MYSQL.value,
+                returns_result_set=(kind is RoutineKind.PROCEDURE and has_unbound_result_set(cleaned_ddl)),
+            ))
+        return out
+
+    def _triggers(self, db: str) -> List[Trigger]:
+        rows = self._try_qall(
+            "SELECT TRIGGER_NAME, EVENT_OBJECT_TABLE, ACTION_TIMING, EVENT_MANIPULATION, ACTION_STATEMENT "
+            "FROM information_schema.TRIGGERS "
+            "WHERE TRIGGER_SCHEMA=%s ORDER BY EVENT_OBJECT_TABLE, TRIGGER_NAME", db)
+        out: List[Trigger] = []
+        for tname, tbl, timing, ev, stmt in rows:
+            full_ddl = ""
+            try:
+                show_row = self._q1("SHOW CREATE TRIGGER {}".format(quote_mysql(db, str(tname))))
+                if show_row and len(show_row) >= 3 and show_row[2]:
+                    full_ddl = str(show_row[2])
+            except Exception:  # noqa: BLE001
+                full_ddl = ""
+            if not full_ddl and stmt:
+                full_ddl = "CREATE TRIGGER `{}` {} {} ON `{}` FOR EACH ROW {}".format(
+                    tname, str(timing or "BEFORE").upper(), str(ev or "INSERT").upper(), tbl, str(stmt).strip()
+                )
+            cleaned = strip_mysql_definer_and_delimiters(full_ddl, source_schema=db)
+            out.append(Trigger(
+                name=str(tname),
+                table=str(tbl),
+                timing=str(timing or "BEFORE").upper(),
+                events=[str(ev or "INSERT").upper()],
+                body=cleaned,
+                schema=db,
+            ))
+        return out
+
+    def _events(self, db: str) -> List[ScheduledEvent]:
+        rows = self._try_qall(
+            "SELECT EVENT_NAME, EVENT_TYPE, INTERVAL_VALUE, INTERVAL_FIELD, EXECUTE_AT, STATUS, EVENT_DEFINITION "
+            "FROM information_schema.EVENTS WHERE EVENT_SCHEMA=%s ORDER BY EVENT_NAME", db)
+        out: List[ScheduledEvent] = []
+        for ename, etype, ival, ifield, exec_at, status, edef in rows:
+            if str(etype or "").upper() == "RECURRING" and ival and ifield:
+                sched = "EVERY {} {}".format(ival, ifield)
+            else:
+                sched = "AT {}".format(exec_at or "")
+            cleaned = strip_mysql_definer_and_delimiters(str(edef or ""), source_schema=db)
+            out.append(ScheduledEvent(
+                name=str(ename),
+                schedule=sched.strip(),
+                body=cleaned,
+                cron_expr=mysql_schedule_to_cron(sched),
+                enabled=(str(status or "ENABLED").upper() == "ENABLED"),
+                schema=db,
+            ))
         return out
 
     # --- data ------------------------------------------------------------

@@ -46,7 +46,15 @@ def smoke_test(cfg: ProjectConfig) -> Dict[str, object]:
         report["uuidv7"] = getattr(caps, "uuidv7", False)
         report["gen_random_uuid"] = getattr(caps, "gen_random_uuid", True)
         report["database_branches"] = getattr(caps, "database_branches", False)
+        report["ephemeral_branches"] = getattr(caps, "ephemeral_branches", False)
         report["json_table"] = getattr(caps, "json_table", False)
+        report["pg18_extensions"] = getattr(caps, "pg18_extensions", False)
+        report["available_extensions"] = list(getattr(caps, "available_extensions", []) or [])
+        report["plpgsql_overloads"] = getattr(caps, "plpgsql_overloads", False)
+        report["mysql_psm_native"] = getattr(caps, "mysql_psm_native", False)
+        report["transactional_ddl"] = getattr(caps, "transactional_ddl", False)
+        report["bulk_load_mode"] = getattr(caps, "bulk_load_mode", False)
+        report["materialized_views"] = getattr(caps, "materialized_views", False)
         report["enforces_check"] = caps.enforces_check
         report["enforces_fk"] = caps.enforces_fk
         # NULL vs empty-string fidelity round-trip
@@ -167,7 +175,15 @@ def run_wizard(config_path: str = "config.toml") -> None:
                     "uuidv7",
                     "gen_random_uuid",
                     "database_branches",
+                    "ephemeral_branches",
                     "json_table",
+                    "pg18_extensions",
+                    "available_extensions",
+                    "plpgsql_overloads",
+                    "mysql_psm_native",
+                    "transactional_ddl",
+                    "bulk_load_mode",
+                    "materialized_views",
                 )
             )
         }

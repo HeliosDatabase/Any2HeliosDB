@@ -308,7 +308,7 @@ class PsycopgDriver(TargetDriver):
         """Set best-effort Nano bulk-load session GUCs outside chunk transactions."""
         if (
             not self.bulk_load_gucs
-            or self.capabilities.edition is not Edition.NANO
+            or not (self.capabilities.bulk_load_mode or self.capabilities.edition is Edition.NANO)
             or self._is_proxy_sharded()
             or self._in_txn
             or not getattr(self.conn, "autocommit", False)
@@ -317,20 +317,24 @@ class PsycopgDriver(TargetDriver):
             return
         resets: List[str] = []
         with self.conn.cursor() as cur:
-            for stmt, reset_stmt in (
-                ("SET bulk_load_mode = true", "SET bulk_load_mode = false"),
-                ("SET helios.fk_validation = 'off'", "SET helios.fk_validation = 'on'"),
-            ):
+            try:
+                cur.execute("SET bulk_load_mode = true")
+                resets.append("SET bulk_load_mode = false")
+            except Exception:  # noqa: BLE001
                 try:
-                    cur.execute(stmt)
-                    resets.append(reset_stmt)
+                    cur.execute("SET bulk_load_mode = 'on'")
+                    resets.append("RESET bulk_load_mode")
                 except Exception:  # noqa: BLE001
-                    if "fk_validation" in stmt:
-                        try:
-                            cur.execute("SET fk_validation = deferred")
-                            resets.append("RESET fk_validation")
-                        except Exception:  # noqa: BLE001
-                            pass
+                    pass
+            try:
+                cur.execute("SET helios.fk_validation = 'off'")
+                resets.append("SET helios.fk_validation = 'on'")
+            except Exception:  # noqa: BLE001
+                try:
+                    cur.execute("SET fk_validation = deferred")
+                    resets.append("RESET fk_validation")
+                except Exception:  # noqa: BLE001
+                    pass
         try:
             yield
         finally:
@@ -340,7 +344,12 @@ class PsycopgDriver(TargetDriver):
                         with self.conn.cursor() as cur:
                             cur.execute(reset_stmt)
                     except Exception:  # noqa: BLE001
-                        pass
+                        if reset_stmt == "RESET bulk_load_mode":
+                            try:
+                                with self.conn.cursor() as cur:
+                                    cur.execute("SET bulk_load_mode = false")
+                            except Exception:  # noqa: BLE001
+                                pass
 
     def _probe_copy_oids(self, cur, qt: str, cols: str, ncols: int) -> Optional[List[int]]:
         """Query target column wire OIDs for binary COPY; returns None if unavailable."""
@@ -473,7 +482,22 @@ class PsycopgDriver(TargetDriver):
     ) -> int:
         qt = quote_table(target_table)
         cols = ", ".join(quote_ident(c) for c in columns)
+        # Autocommit COPY on Nano 5.3 enters the Wave 5C SstFileWriter fast path
+        # without unnecessary transaction buffering overhead.
+        autocommit_sst = bool(
+            (self.capabilities.bulk_load_mode or self.capabilities.edition is Edition.NANO)
+            and not self._is_proxy_sharded()
+            and not self._in_txn
+            and getattr(self.conn, "autocommit", False)
+        )
         with self._bulk_load_session():
+            if autocommit_sst:
+                with self.conn.cursor() as cur:
+                    if self._proxy_allows_copy(cur, qt):
+                        return self._copy_into_cursor(cur, qt, cols, len(columns), rows)
+                    return self._exec_literal_inserts(
+                        cur, target_table, columns, [tuple(r) for r in rows]
+                    )
             with self.conn.transaction():
                 with self.conn.cursor() as cur:
                     if self._proxy_allows_copy(cur, qt):
