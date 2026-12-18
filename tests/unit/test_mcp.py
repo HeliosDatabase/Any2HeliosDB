@@ -750,9 +750,9 @@ def test_initialize_negotiates_supported_protocol_versions():
         {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
         _principal(Role.VIEWER),
     )
-    assert r_default["result"]["protocolVersion"] == "2025-06-18"
+    assert r_default["result"]["protocolVersion"] == "2026-07-28"
 
-    for req_ver in ("2024-11-05", "2025-03-26", "2025-06-18"):
+    for req_ver in ("2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25", "2026-07-28"):
         r = disp.handle(
             {"jsonrpc": "2.0", "id": 2, "method": "initialize", "params": {"protocolVersion": req_ver}},
             _principal(Role.VIEWER),
@@ -763,7 +763,7 @@ def test_initialize_negotiates_supported_protocol_versions():
         {"jsonrpc": "2.0", "id": 3, "method": "initialize", "params": {"protocolVersion": "1999-01-01"}},
         _principal(Role.VIEWER),
     )
-    assert r_unknown["result"]["protocolVersion"] == "2025-06-18"
+    assert r_unknown["result"]["protocolVersion"] == "2026-07-28"
 
 
 def test_tools_list_has_annotations_and_strict_additional_properties():

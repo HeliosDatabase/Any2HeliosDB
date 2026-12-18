@@ -16,7 +16,7 @@ from __future__ import annotations
 import os
 import tempfile
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from ..errors import Any2HeliosError
 from .auth import ForbiddenError, Principal, Role
@@ -41,6 +41,21 @@ class Tool:
     destructive: bool = False
     idempotent: bool = False
     open_world: bool = False
+    ttl_ms: Optional[int] = None
+    cache_scope: Optional[str] = None
+
+    def cache_hints(self) -> Tuple[int, str]:
+        """Deterministic MCP 2026-07-28 cache metadata (ttlMs, cacheScope)."""
+        if self.ttl_ms is not None and self.cache_scope is not None:
+            return int(self.ttl_ms), str(self.cache_scope)
+        if self.read_only:
+            if self.name in ("doctor", "list_config", "validate_config"):
+                return (60_000 if self.ttl_ms is None else int(self.ttl_ms),
+                        self.cache_scope or "global")
+            return (15_000 if self.ttl_ms is None else int(self.ttl_ms),
+                    self.cache_scope or "session")
+        return (0 if self.ttl_ms is None else int(self.ttl_ms),
+                self.cache_scope or "none")
 
     def input_schema(self) -> Dict[str, Any]:
         return {
@@ -51,8 +66,9 @@ class Tool:
         }
 
     def to_meta(self) -> Dict[str, Any]:
-        """The ``tools/list`` entry (MCP wire shape) augmented with annotations and role."""
+        """The ``tools/list`` entry (MCP wire shape) augmented with annotations, role, and cache hints."""
         title = self.title or self.name
+        ttl_ms, cache_scope = self.cache_hints()
         return {
             "name": self.name,
             "title": title,
@@ -65,8 +81,14 @@ class Tool:
                 "idempotentHint": bool(self.idempotent),
                 "openWorldHint": bool(self.open_world),
             },
+            "ttlMs": ttl_ms,
+            "cacheScope": cache_scope,
             # Non-standard hint so agents can pre-filter by role.
-            "_meta": {"requiredRole": self.role.value},
+            "_meta": {
+                "requiredRole": self.role.value,
+                "ttlMs": ttl_ms,
+                "cacheScope": cache_scope,
+            },
         }
 
 
@@ -1058,7 +1080,14 @@ class ToolRegistry:
                         "idempotentHint": False,
                         "openWorldHint": False,
                     },
-                    "_meta": {"requiredRole": Role.VIEWER.value, "profile": "compact"},
+                    "ttlMs": 0,
+                    "cacheScope": "none",
+                    "_meta": {
+                        "requiredRole": Role.VIEWER.value,
+                        "profile": "compact",
+                        "ttlMs": 0,
+                        "cacheScope": "none",
+                    },
                 },
                 {
                     "name": "a2h_list_actions",
@@ -1077,7 +1106,14 @@ class ToolRegistry:
                         "idempotentHint": True,
                         "openWorldHint": False,
                     },
-                    "_meta": {"requiredRole": Role.VIEWER.value, "profile": "compact"},
+                    "ttlMs": 60_000,
+                    "cacheScope": "session",
+                    "_meta": {
+                        "requiredRole": Role.VIEWER.value,
+                        "profile": "compact",
+                        "ttlMs": 60_000,
+                        "cacheScope": "session",
+                    },
                 },
             ]
         return [t.to_meta() for t in self.visible_to(principal)]
@@ -1118,6 +1154,19 @@ class ToolRegistry:
                     raise Any2HeliosError("a2h 'args' must be an object")
                 return self._call_direct(principal, action, sub_args)
         return self._call_direct(principal, name, args)
+
+    def cache_hints(self, name: str, args: Optional[Dict[str, Any]] = None) -> Tuple[int, str]:
+        """Return deterministic (ttlMs, cacheScope) for a tool call."""
+        if self.profile == "compact":
+            if name == "a2h_list_actions":
+                return (60_000, "session")
+            if name == "a2h" and isinstance(args, dict):
+                action = args.get("action")
+                if isinstance(action, str) and action in self._tools:
+                    return self._tools[action].cache_hints()
+            return (0, "none")
+        tool = self._tools.get(name)
+        return tool.cache_hints() if tool is not None else (0, "none")
 
     def _call_direct(
         self, principal: Principal, name: str, args: Dict[str, Any]

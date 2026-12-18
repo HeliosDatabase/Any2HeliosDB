@@ -1,0 +1,54 @@
+name: Ora2Pg Successor Proof Kit
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "demos/ora2pg-successor/**"
+      - "src/any2heliosdb/**"
+      - ".github/workflows/migration-proof.yml"
+  pull_request:
+    paths:
+      - "demos/ora2pg-successor/**"
+      - "src/any2heliosdb/**"
+      - ".github/workflows/migration-proof.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  proof-kit-pg16:
+    name: Assess, Migrate, SHA-256 Parity & CDC vs PostgreSQL 16
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: helios_target
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U postgres -d helios_target"
+          --health-interval=2s
+          --health-timeout=5s
+          --health-retries=15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install Any2HeliosDB
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e .
+      - name: Run Ora2Pg Successor Proof Kit
+        env:
+          PGHOST: 127.0.0.1
+          PGPORT: "5432"
+          PGUSER: postgres
+          PGPASSWORD: postgres
+          PGDATABASE: helios_target
+        run: bash demos/ora2pg-successor/run_proof.sh

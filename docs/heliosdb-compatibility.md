@@ -61,6 +61,15 @@ The practical consequences:
 | Validation (`test` / `test-count` / `test-data` / `test-functional`) | ✅ | ✅ | ✅ |
 | CDC apply (`replicat`) | ✅ (batched upsert, `>= 3.58.5`) | ✅ | ✅ (batched upsert) |
 
+
+## Coordination Contracts: Oracle TNS (`HeliosDB-Full`) & Concurrent Transactions (`HeliosDB-Lite`)
+
+Cross-repository behavioral requirements are tracked in the coordination contract
+`HDB-CONTRACT-A2H-2026-12` (`/home/admin/HDB/sprint/coordination/contracts/a2h_tns_and_lite_tx.md`):
+
+- **HeliosDB-Full Native Oracle TNS/TTC (`--driver native`):** `NativeOracleDriver` (`python-oracledb` thin mode) classifies TNS/TTC connection failures across `tcp-connect`, `tns-accept-vsnnum` (`>= 0x013B` / `315`), `tns-packet-framing` (4-byte large-SDU framing after `ACCEPT`), and `ttc-authentication` (including clean TTC logoff within `_CLOSE_CALL_TIMEOUT_MS`). Thick mode (`thick = true`) and `sysdba = true` options are configured in `[source]` for Oracle Instant Client / NNE servers.
+- **HeliosDB-Lite Concurrent Transactions & Retry:** `CapabilityMatrix` treats `Edition.LITE` (`3.x`) as serialized-write by default until `Lite` verifies non-blocking MVCC concurrency with explicit `lock_timeout` and `SQLSTATE 40001` (`serialization_failure`) / `40P01` (`deadlock_detected`). `_exec_with_retry` applies bounded exponential backoff + jitter on `40001` / `40P01` without duplicating committed rows.
+
 ## See also
 
 - [Troubleshooting](troubleshooting.md) — common errors and minimum builds.

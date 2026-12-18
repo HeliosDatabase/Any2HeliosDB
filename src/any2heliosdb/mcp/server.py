@@ -26,7 +26,7 @@ import sys
 from typing import Any, Dict, List, Optional, Union
 
 from .auth import AuthError, Principal, Role, TokenAuthenticator
-from .protocol import INTERNAL_ERROR, PARSE_ERROR, Dispatcher, _error
+from .protocol import HEADER_MISMATCH, INTERNAL_ERROR, PARSE_ERROR, PROTOCOL_VERSION, Dispatcher, _error
 from .tools import ToolRegistry, build_catalog
 
 
@@ -60,13 +60,32 @@ def _make_http_handler(dispatcher: Dispatcher, auth: TokenAuthenticator):
         def log_message(self, fmt: str, *args: Any) -> None:  # noqa: A003
             return
 
-        def _send_json(self, code: int, payload: Union[Dict[str, Any], List[Any]]) -> None:
+        def _is_2026_07_28(self) -> bool:
+            return (self.headers.get("MCP-Protocol-Version") or "").strip() == "2026-07-28"
+
+        def _send_json(
+            self,
+            code: int,
+            payload: Union[Dict[str, Any], List[Any]],
+            extra_headers: Optional[Dict[str, str]] = None,
+        ) -> None:
             body = json.dumps(payload).encode("utf-8")
             self.send_response(code)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
+            self.send_header("MCP-Protocol-Version", PROTOCOL_VERSION)
+            if extra_headers:
+                for k, v in extra_headers.items():
+                    self.send_header(k, v)
             self.end_headers()
             self.wfile.write(body)
+
+        def _send_405(self, allow: str, message: str) -> None:
+            self._send_json(
+                405,
+                {"error": "method_not_allowed", "message": message},
+                extra_headers={"Allow": allow},
+            )
 
         def _send_401(self, message: str) -> None:
             body = json.dumps({"error": "unauthorized", "message": message}).encode("utf-8")
@@ -91,8 +110,14 @@ def _make_http_handler(dispatcher: Dispatcher, auth: TokenAuthenticator):
             if path in ("/healthz", "/health"):
                 self._send_json(200, {"status": "ok", "server": "any2heliosdb-mcp"})
                 return
+            if path == "/mcp" and self._is_2026_07_28():
+                self._send_405(
+                    "POST",
+                    "Standalone GET /mcp is not supported under MCP-Protocol-Version 2026-07-28",
+                )
+                return
             if path in ("/mcp", "/sse"):
-                # SSE channel of streamable-HTTP. Authenticated, then held open;
+                # Legacy SSE channel of streamable-HTTP. Authenticated, then held open;
                 # this minimal server pushes no unsolicited messages, so we keep
                 # a heartbeat-free open stream that the client may close anytime.
                 principal = self._authenticate()
@@ -108,6 +133,14 @@ def _make_http_handler(dispatcher: Dispatcher, auth: TokenAuthenticator):
                     self.wfile.flush()
                 except Exception:  # noqa: BLE001
                     pass
+                return
+            self._send_json(404, {"error": "not found"})
+
+        def do_DELETE(self) -> None:  # noqa: N802
+            path = self.path.split("?", 1)[0]
+            if path == "/mcp":
+                allow = "POST" if self._is_2026_07_28() else "GET, POST"
+                self._send_405(allow, "DELETE /mcp is not supported (stateless MCP server)")
                 return
             self._send_json(404, {"error": "not found"})
 
@@ -129,13 +162,23 @@ def _make_http_handler(dispatcher: Dispatcher, auth: TokenAuthenticator):
             except (ValueError, UnicodeDecodeError) as e:
                 self._send_json(200, _error(None, PARSE_ERROR, "invalid JSON: {}".format(e)))
                 return
+            req_headers = dict(self.headers.items())
             try:
                 if isinstance(message, list):  # JSON-RPC batch
-                    out = [r for r in (dispatcher.handle(m, principal) for m in message)
-                           if r is not None]
-                    self._send_json(200, out if out else {"jsonrpc": "2.0", "result": {}})
+                    out = [
+                        r for r in (dispatcher.handle(m, principal, headers=req_headers) for m in message)
+                        if r is not None
+                    ]
+                    has_hdr_err = any(
+                        isinstance(r, dict) and r.get("error", {}).get("code") == HEADER_MISMATCH
+                        for r in out
+                    )
+                    self._send_json(
+                        400 if has_hdr_err else 200,
+                        out if out else {"jsonrpc": "2.0", "result": {}},
+                    )
                     return
-                response = dispatcher.handle(message, principal)
+                response = dispatcher.handle(message, principal, headers=req_headers)
             except Exception as e:  # noqa: BLE001
                 self._send_json(200, _error(message.get("id") if isinstance(message, dict) else None,
                                             INTERNAL_ERROR, str(e)))
@@ -144,7 +187,8 @@ def _make_http_handler(dispatcher: Dispatcher, auth: TokenAuthenticator):
                 # Notification: HTTP needs a body; 202 Accepted with empty object.
                 self._send_json(202, {})
                 return
-            self._send_json(200, response)
+            code = 400 if response.get("error", {}).get("code") == HEADER_MISMATCH else 200
+            self._send_json(code, response)
 
     return _Handler
 

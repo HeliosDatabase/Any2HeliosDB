@@ -1,0 +1,36 @@
+# Smithery MCP configuration for Any2HeliosDB
+# Docs: https://smithery.ai/docs/config
+
+startCommand:
+  type: stdio
+  configSchema:
+    type: object
+    properties:
+      toolProfile:
+        type: string
+        enum: ["full", "compact"]
+        default: "compact"
+        description: "MCP tool exposure profile ('full' exposes all tools; 'compact' exposes a2h + a2h_list_actions)."
+      stdioRole:
+        type: string
+        enum: ["viewer", "operator", "admin"]
+        default: "admin"
+        description: "RBAC role granted to the local stdio MCP caller."
+  commandFunction: |-
+    (config) => ({
+      command: "uvx",
+      args: [
+        "any2heliosdb",
+        "mcp",
+        "serve",
+        "--transport",
+        "stdio",
+        "--tool-profile",
+        config.toolProfile || "compact",
+        "--stdio-role",
+        config.stdioRole || "admin",
+      ],
+    })
+  exampleConfig:
+    toolProfile: "compact"
+    stdioRole: "admin"
