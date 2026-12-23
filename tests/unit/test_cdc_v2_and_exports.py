@@ -508,12 +508,15 @@ def test_cdc_mode_validation_and_mcp_schema(tmp_path):
     assert "mssql_cdc" in extract_tool.input_schema()["properties"]["mode"]["enum"]
 
     import os
+    import re
     import subprocess
     import sys
     from pathlib import Path
 
     env = os.environ.copy()
     env["PYTHONPATH"] = str(Path(__file__).resolve().parents[2] / "src")
+    env["NO_COLOR"] = "1"
+    env["TERM"] = "dumb"
     proc = subprocess.run(
         [sys.executable, "-m", "any2heliosdb", "extract", "--help"],
         capture_output=True,
@@ -522,4 +525,4 @@ def test_cdc_mode_validation_and_mcp_schema(tmp_path):
         timeout=20,
     )
     assert proc.returncode == 0
-    assert "--mode" in proc.stdout
+    assert "--mode" in re.sub(r"\x1b\[[0-9;]*m", "", proc.stdout)

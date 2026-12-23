@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -11,12 +12,15 @@ import yaml
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 
 
 def _run_a2h(*args: str, stdin_data: str | None = None, env_extra: dict[str, str] | None = None):
     env = os.environ.copy()
     src_dir = str(REPO_ROOT / "src")
     env["PYTHONPATH"] = src_dir + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+    env["NO_COLOR"] = "1"
+    env["TERM"] = "dumb"
     if env_extra:
         env.update(env_extra)
     return subprocess.run(
@@ -39,6 +43,7 @@ def test_a2h_help_lists_ora2pg_and_mcp_verbs():
 def test_a2h_mcp_serve_help_exposes_all_flags():
     proc = _run_a2h("mcp", "serve", "--help")
     assert proc.returncode == 0
+    plain = _ANSI_RE.sub("", proc.stdout)
     for flag in (
         "--host",
         "--port",
@@ -49,7 +54,7 @@ def test_a2h_mcp_serve_help_exposes_all_flags():
         "--tool-profile",
         "--allow-non-loopback",
     ):
-        assert flag in proc.stdout
+        assert flag in plain
 
 
 def test_a2h_mcp_serve_stdio_roundtrip():
