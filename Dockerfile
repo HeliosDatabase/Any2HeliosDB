@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 FROM python:3.12-slim
 
-ARG VERSION=1.6.0
+ARG VERSION=1.7.0
 
 LABEL org.opencontainers.image.title="Any2HeliosDB" \
       org.opencontainers.image.description="Zero-JVM database migration toolkit and MCP server for Oracle, MySQL, PostgreSQL, SQL Server, and SQLite -> HeliosDB-Nano, HeliosProxy, or PostgreSQL." \

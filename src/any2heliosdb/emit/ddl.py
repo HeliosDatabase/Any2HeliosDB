@@ -198,3 +198,32 @@ def render_primary_key(table: Table, preserve_case: bool = False) -> Optional[st
 def render_extension(ext: Extension) -> str:
     """Render ``CREATE EXTENSION`` without IF NOT EXISTS so unsupported extensions fail loudly."""
     return 'CREATE EXTENSION "{}";'.format(ext.name.replace('"', '""'))
+
+
+def render_partition_ddl(table: Table, preserve_case: bool = False) -> Optional[str]:
+    """Render a declarative PostgreSQL / HeliosDB-Nano partition blueprint for review."""
+    pinfo = getattr(getattr(table, "options", None), "partition", None)
+    if pinfo is None:
+        return None
+    ptype = str(getattr(pinfo.partition_type, "value", pinfo.partition_type)).upper()
+    cols = ", ".join(ident(c, preserve_case) for c in (pinfo.columns or ()))
+    parent = ident(table.name, preserve_case)
+    lines: List[str] = [
+        "-- PARTITION BY {} ({})  -- apply clause on {} when converting from flat table".format(
+            ptype, cols, parent
+        )
+    ]
+    for idx, part in enumerate(pinfo.partitions or ()):
+        child = ident("{}_{}".format(table.name, part.name), preserve_case)
+        raw_val = (part.value or "").strip()
+        if raw_val:
+            bound = raw_val
+        elif ptype == "RANGE":
+            bound = "FOR VALUES FROM (<min>) TO (<max>)"
+        elif ptype == "LIST":
+            bound = "FOR VALUES IN (<values>)"
+        else:
+            mod = max(1, len(pinfo.partitions))
+            bound = "FOR VALUES WITH (MODULUS {}, REMAINDER {})".format(mod, idx)
+        lines.append("CREATE TABLE {} PARTITION OF {} {};".format(child, parent, bound))
+    return "\n".join(lines)

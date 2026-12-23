@@ -190,8 +190,9 @@ def build_ddl(cfg: "ProjectConfig", schema: "Schema") -> str:
         pv, _notes = _portable_view(v, view_dialect, view_caps, bool_cols)
         parts.append(ddl.render_view(pv, pc))
     if view_caps is not None and getattr(view_caps, "materialized_views", False):
-        for mv in _src_mviews:
-            parts.append(ddl.render_materialized_view(mv, pc))
+        for mv in _order_views(_src_mviews):
+            pmv, _notes = _portable_view(mv, view_dialect, view_caps, bool_cols)
+            parts.append(ddl.render_materialized_view(pmv, pc))
     for tr in ordered_t:
         tr_sql = _render_native_trigger_sql(tr, src_dialect or None, view_caps, pc)
         if tr_sql:

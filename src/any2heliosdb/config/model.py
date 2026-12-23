@@ -174,6 +174,10 @@ class CdcConfig:
     poison_max_per_run: int = 25
     trail_rotate_mb: int = 256
     txn_apply: str = "auto"
+    # Capture mode: "auto" picks the dialect default (Oracle -> scn, MySQL -> binlog,
+    # PostgreSQL -> logical, MSSQL -> mssql_cdc, SQLite -> sqlite_diff). Set
+    # "logminer" with source.dialect = "oracle" for Oracle LogMiner log-based CDC.
+    mode: str = "auto"
 
 
 @dataclass

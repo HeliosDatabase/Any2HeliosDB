@@ -754,7 +754,7 @@ def migrate(
                 stats.warnings.append("view {}: {}".format(v.name, e))
 
         if not is_oracle and not is_mysql and getattr(caps, "materialized_views", False):
-            for mv in src_mviews:
+            for mv in _order_views(src_mviews):
                 try:
                     _exec_optional_ddl(
                         target,
@@ -764,9 +764,12 @@ def migrate(
                 except Exception:  # noqa: BLE001
                     pass
                 try:
+                    pmv, notes = _portable_view(mv, dialect, target.capabilities, bool_cols)
+                    for note in notes:
+                        stats.warnings.append("materialized view {}: {}".format(mv.name, note))
                     _exec_optional_ddl(
                         target,
-                        render_materialized_view(mv, keep_source_case),
+                        render_materialized_view(pmv, keep_source_case),
                         in_txn=use_tx_ddl,
                     )
                     stats.mviews += 1

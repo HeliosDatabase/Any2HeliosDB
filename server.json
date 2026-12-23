@@ -17,12 +17,12 @@
     "url": "https://github.com/HeliosDatabase/Any2HeliosDB",
     "source": "github"
   },
-  "version": "1.6.0",
+  "version": "1.7.0",
   "packages": [
     {
       "registryType": "pypi",
       "identifier": "any2heliosdb",
-      "version": "1.6.0",
+      "version": "1.7.0",
       "runtimeHint": "uvx",
       "transport": {
         "type": "stdio"

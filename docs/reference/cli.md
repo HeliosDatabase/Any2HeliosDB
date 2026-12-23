@@ -658,9 +658,9 @@ untouched.
 ## Change data capture
 
 A GoldenGate-style **Extract → trail → Replicat** pipeline where capture and
-apply advance on independent, durable cursors. Capture supports Oracle
-**SCN-watermark**, **MySQL binlog**, **PostgreSQL logical decoding (`test_decoding`)**,
-and **SQLite snapshot-diff (`sqlite_diff`)**. See
+apply advance on independent, durable cursors. Capture supports Oracle **SCN-watermark** and **LogMiner** (`--mode logminer`),
+**MySQL binlog**, **PostgreSQL logical decoding (`test_decoding`)**, **SQL Server CDC**
+(`mssql_cdc`), and **SQLite snapshot-diff (`sqlite_diff`)**. See
 [docs/cdc.md](../cdc.md) for the full model and
 [examples scenario 5](../guides/examples.md#scenario-5) for runnable cycles.
 
@@ -686,6 +686,7 @@ table in the configured schema). The registered table set is then **pinned**.
 
 | Option | Purpose |
 |---|---|
+| `--mode MODE` | Override `[cdc] mode` (`auto\|scn\|logminer\|binlog\|logical\|mssql_cdc\|sqlite_diff`). |
 | `--refresh-tables` | Adopt tables that appeared in the source since registration and **snapshot-load** their current rows into the trail (as INSERT records) before their CDC events flow. Without it, a new source table is reported (a warning each cycle) but not captured. PK-less new tables are reported and skipped. |
 | `--drop` | Tear the extract down: drop the PostgreSQL logical slot (so it stops pinning WAL) and remove the registry entry. Keeps the trail unless `--purge-trail`. |
 | `--purge-trail` | With `--drop`, also delete the trail directory (a clean slate). |
@@ -711,6 +712,12 @@ workflow. Over MCP, the `extract` tool takes `refresh_tables` / `drop` /
 - **PostgreSQL (logical decoding).** `test_decoding` slot capture (real I/U/D
   incl. **deletes** and pre-images for PK changes), with LSN mirrored in
   `binlog.pos` and cluster epoch safety in `epoch.id`.
+- **Oracle (LogMiner, `--mode logminer`).** Log-based capture via `DBMS_LOGMNR` /
+  `V$LOGMNR_CONTENTS` (requires supplemental logging; emits real I/U/D, PK-move
+  `before_key`, `txn_id` + `txn_end`, and `epoch.id` RESETLOGS safety).
+- **SQL Server (`mssql_cdc`).** Native `cdc.fn_cdc_get_all_changes_*` capture with
+  `all update old` before/after pairing, cross-table txn ordering, and atomic
+  `trail/<name>/mssql_lsn.pos` cursor persistence.
 - **SQLite (`sqlite_diff`).** Snapshot-diff capture against atomically saved
   `trail/<name>/sqlite_state.json`, emitting child-before-parent `D` and
   parent-before-child `I`/`U` records with `[watermark, seq]` positions.

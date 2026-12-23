@@ -61,16 +61,15 @@ mssql = ["pyodbc>=5.0"]
 mcp = ["mcp>=1.0 ; python_version >= '3.10'"]
 # Use embedded HeliosDB-Nano (in-process) as the resumable-load ledger backend
 # instead of the stdlib sqlite3 default ([options] manifest_backend = "nano").
-# NOTE: heliosdb-nano-embedded is not yet published on PyPI — installing this
-# extra from PyPI fails; it requires the private index / a local wheel (see
-# docs/guides/configuration.md). Deliberately EXCLUDED from `all` below so the
-# advertised `pip install any2heliosdb[all]` works for public users; re-add it
-# to `all` when the wheel is published (tracked in the team backlog).
+# NOTE: PyPI currently hosts heliosdb-nano-embedded 4.31.1 (linux x86_64 only),
+# not >=5.0.1 — installing this extra from PyPI fails until the >=5.0.1 wheels
+# are published (tracked in the Nano team backlog). Deliberately EXCLUDED from
+# `all` below so `pip install any2heliosdb[all]` works for public users.
 nano-manifest = ["heliosdb-nano-embedded>=5.0.1"]
 nano-embedded = ["heliosdb-nano-embedded>=5.0.1"]
 all = ["oracledb>=2.0", "PyMySQL>=1.1", "mysql-replication>=1.0", "pyodbc>=5.0",
        "mcp>=1.0 ; python_version >= '3.10'"]
-dev = ["pytest>=7", "pytest-cov", "ruff", "mypy"]
+dev = ["pytest>=7", "pytest-cov", "PyYAML>=6.0", "ruff", "mypy"]
 
 [project.scripts]
 a2h = "any2heliosdb.cli:main"

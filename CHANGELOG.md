@@ -3,6 +3,24 @@
 All notable changes to Any2HeliosDB are documented here. This project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [1.7.0] — 2026-12-23
+
+### Added
+- **Oracle LogMiner & SQL Server Native CDC (`cdc/sources/oracle_logminer.py`, `cdc/sources/mssql_cdc.py`, `cdc/engine.py`, `config/`, `cli.py`, `mcp/tools.py`):**
+  - Added `[cdc] mode` (`auto | scn | logminer | binlog | logical | mssql_cdc | sqlite_diff`), CLI `a2h extract --mode`, and MCP `extract.mode`.
+  - Implemented `OracleLogMinerSource` (`DBMS_LOGMNR` / `V$LOGMNR_CONTENTS`) with quote-aware `parse_logminer_redo` (`INSERT`/`UPDATE`/`DELETE`, `TO_DATE`/`TO_TIMESTAMP`/`HEXTORAW`/`EMPTY_CLOB`/`EMPTY_BLOB`, PK-move `before_key`, `ROWID` stripping), `<dbid>:<resetlogs_change#>` `epoch.id` safety, supplemental-logging guard, `txn_id` + `txn_end`, and lag reporting.
+  - Implemented `MssqlCdcSource` (`cdc.fn_cdc_get_all_changes_*` with `'all update old'`) pairing before/after update rows (including PK-move `before_key`), merging cross-table transactions in LSN order, persisting `trail/<name>/mssql_lsn.pos` atomically, verifying `is_cdc_enabled = 1`, and reporting `lsn_behind` lag.
+  - Updated `_LOG_BASED_DIALECTS` and `_default_reconcile_deletes` to default delete reconciliation OFF for `mssql` and Oracle `logminer`.
+- **Materialized View Dependency Ordering & Partition Review DDL (`emit/ddl.py`, `plsql/procedural.py`, `core/export.py`, `core/orchestrator.py`):**
+  - Ordered materialized views topologically via `_order_views()` and applied `_portable_view()` before emitting/executing `CREATE MATERIALIZED VIEW`.
+  - Added `render_partition_ddl()` and emitted declarative partition blueprints inside `.review.sql` for partitioned source tables.
+- **MCP `2026-07-28` Stateless Compliance, Smithery & Ora2Pg Proof Kit (included from `a5ad97a`):**
+  - Added `2026-07-28` protocol negotiation and `server/discover`, `smithery.yaml`, `demos/ora2pg-successor/`, `.github/workflows/migration-proof.yml`, and subprocess CLI entrypoint tests.
+
+### Fixed
+- Added `PyYAML>=6.0` to `[project.optional-dependencies].dev` in `pyproject.toml`, restoring green `CI` test collection (`tests/unit/test_cli_entrypoints.py`) across Python `3.9`, `3.11`, and `3.13`.
+- Upgraded GitHub Actions workflows and the composite diff Action to Node 24-native action releases (`actions/checkout@v6`, `actions/setup-python@v6`, `actions/upload-artifact@v7`, `actions/download-artifact@v8`).
+
 ## [1.6.0] — 2026-12-16
 
 ### Added

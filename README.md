@@ -156,9 +156,9 @@ ODBC driver).
 MySQL → HeliosDB-Nano / PostgreSQL is validated end-to-end (migrate +
 `test` / `test-count` / `test-data`): `information_schema` introspection,
 `TINYINT(1)` → `BOOLEAN`, `''` preserved (MySQL doesn't fold it to NULL),
-BLOB/unicode intact. CDC capture covers **Oracle** (SCN-watermark), **MySQL
-binlog**, **PostgreSQL logical decoding** (`test_decoding`), and **SQLite
-snapshot-diff** (`sqlite_diff`); Oracle LogMiner and SQL Server CDC remain [roadmap](docs/cdc.md).
+BLOB/unicode intact. CDC capture covers **Oracle** (SCN-watermark and **LogMiner**), **MySQL
+binlog**, **PostgreSQL logical decoding** (`test_decoding`), **SQL Server** native CDC (`mssql_cdc`),
+and **SQLite snapshot-diff** (`sqlite_diff`); see [docs/cdc.md](docs/cdc.md).
 
 Minimum target floors (full details in
 [docs/heliosdb-compatibility.md](docs/heliosdb-compatibility.md)):

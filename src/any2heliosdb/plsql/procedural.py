@@ -257,11 +257,21 @@ def render_review(
                     "-- REVIEW: recreate with CREATE MATERIALIZED VIEW + a refresh strategy.\n"
                     "-- Defining query:\n/*\n{body}\n*/".format(name=m.name, body=m.definition)
                 )
+    from ..emit.ddl import render_partition_ddl
+
+    for tbl in schema.tables:
+        pddl = render_partition_ddl(tbl)
+        if pddl:
+            blocks.append(
+                "-- ===== PARTITIONED TABLE: {name} =====\n"
+                "-- REVIEW: data migrates into a flat table; recreate partitioning using:\n"
+                "/*\n{body}\n*/".format(name=tbl.name, body=pddl)
+            )
     if not blocks:
         return ""
     header = (
         "-- a2h review file: procedural & advanced objects NOT auto-migrated.\n"
-        "-- Surfaced from the source for MANUAL porting or --ai-rewrite. a2h v1.6.0\n"
+        "-- Surfaced from the source for MANUAL porting or --ai-rewrite. a2h v1.7.0\n"
         "-- natively replays PG/MySQL routines when supported by the target; v2.0.0 handles Oracle.\n\n"
     )
     return header + "\n\n".join(blocks) + "\n"

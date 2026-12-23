@@ -50,6 +50,28 @@ def _sqlite_state_file(cfg, name: str) -> str:
     return os.path.join(_trail_dir(cfg, name), "sqlite_state.json")
 
 
+def _mssql_lsn_pos_file(cfg, name: str) -> str:
+    return os.path.join(_trail_dir(cfg, name), "mssql_lsn.pos")
+
+
+def _oracle_logminer_epoch_file(cfg, name: str) -> str:
+    return os.path.join(_trail_dir(cfg, name), "epoch.id")
+
+
+def _mssql_coord_key(lsn_hex: str) -> Optional[Tuple[int, int]]:
+    from .sources.mssql_cdc import lsn_bytes_to_int, lsn_hex_to_bytes
+
+    try:
+        return source_pos_key(lsn_bytes_to_int(lsn_hex_to_bytes(lsn_hex)))
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _mssql_coord_base(lsn_hex: str) -> Optional[int]:
+    key = _mssql_coord_key(lsn_hex)
+    return key[0] if key else None
+
+
 def _mysql_coord_key(coord: str) -> Optional[Tuple[int, int]]:
     """Total-order key of a ``<file>:<pos>`` binlog coordinate string (pos file /
     ``current_position()`` format), comparable with record ``source_pos`` keys."""
@@ -280,7 +302,12 @@ def _snapshot_tables(adapter, trail: Trail, schema_name: str, schema_ir,
     return rows, skipped
 
 
-def run_extract(cfg, name: str, refresh_tables: bool = False) -> Dict[str, object]:
+def run_extract(
+    cfg,
+    name: str,
+    refresh_tables: bool = False,
+    mode: Optional[str] = None,
+) -> Dict[str, object]:
     from ..config.store import build_source_adapter
     from ..constants import SourceDialect
 
@@ -474,6 +501,80 @@ def run_extract(cfg, name: str, refresh_tables: bool = False) -> Dict[str, objec
                 "snapshotted": snap_rows,
             }
 
+        if cfg.source.dialect is SourceDialect.MSSQL:
+            from .sources.mssql_cdc import MssqlCdcSource
+
+            posf = _mssql_lsn_pos_file(cfg, name)
+            since = read_pos(posf)
+            mssql_source = MssqlCdcSource(adapter, schema_name, capture_tables)
+            records, new_lsn, skipped = mssql_source.capture(since or "", limit=cap_batch)
+            trail.heal_torn_tail()
+            if since:
+                records = _drop_already_trailed(trail, records, since_key=_mssql_coord_key(since))
+            else:
+                _require_same_epoch(
+                    trail,
+                    _mssql_coord_key(new_lsn) if new_lsn else None,
+                    name,
+                    "a SQL Server restore or CDC re-enable with lower LSN numbering",
+                )
+            captured = trail.append(records)
+            snap_rows, snap_skipped = _snapshot_and_adopt(
+                cfg, reg, name, refresh_tables, new_tables, adapter, trail,
+                schema_name, schema_ir, current_names,
+                _mssql_coord_base(new_lsn) if new_lsn else None,
+                records,
+            )
+            captured += snap_rows
+            if new_lsn:
+                write_pos_atomic(posf, new_lsn)
+            return {
+                "captured": captured,
+                "watermark": new_lsn or "(cdc)",
+                "since": since or "(current)",
+                "skipped": skipped + snap_skipped,
+                "mode": "mssql_cdc",
+                "new_tables": new_tables,
+                "snapshotted": snap_rows,
+            }
+
+        resolved_mode = (mode or getattr(getattr(cfg, "cdc", None), "mode", "auto") or "auto").strip().lower()
+        if cfg.source.dialect is SourceDialect.ORACLE and resolved_mode == "logminer":
+            from .sources.oracle_logminer import OracleLogMinerSource
+
+            lm_source = OracleLogMinerSource(adapter, schema_name, capture_tables)
+            _require_matching_epoch_identity(
+                _oracle_logminer_epoch_file(cfg, name), lm_source.epoch_identity(), name
+            )
+            records, new_scn, skipped = lm_source.capture(ext.watermark, limit=cap_batch)
+            trail.heal_torn_tail()
+            _require_same_epoch(
+                trail,
+                source_pos_key(new_scn) if new_scn else None,
+                name,
+                "an Oracle RESETLOGS / PITR restore, or pointing the extract at a different database",
+            )
+            if ext.watermark > 0:
+                records = _drop_already_trailed(trail, records, since_key=source_pos_key(ext.watermark))
+            captured = trail.append(records)
+            snap_rows, snap_skipped = _snapshot_and_adopt(
+                cfg, reg, name, refresh_tables, new_tables, adapter, trail,
+                schema_name, schema_ir, current_names,
+                new_scn if new_scn else None,
+                records,
+            )
+            captured += snap_rows
+            reg.set_watermark(name, new_scn)
+            return {
+                "captured": captured,
+                "watermark": new_scn,
+                "since": ext.watermark,
+                "skipped": skipped + snap_skipped,
+                "mode": "logminer",
+                "new_tables": new_tables,
+                "snapshotted": snap_rows,
+            }
+
         # Default: Oracle SCN-watermark capture.
         oracle_source = OracleScnSource(adapter, schema_name, capture_tables)
         records, new_watermark, skipped = oracle_source.capture(ext.watermark)
@@ -576,14 +677,20 @@ def _mysql_binlog_behind(current: Optional[str],
 # (TOAST-omitting) image at the new key -> silent TOAST loss with no crash. These
 # sources therefore default reconcile OFF; snapshot sources (Oracle SCN, which
 # cannot observe deletes) default it ON.
-_LOG_BASED_DIALECTS = frozenset({"mysql", "postgresql", "sqlite"})
+_LOG_BASED_DIALECTS = frozenset({"mysql", "postgresql", "sqlite", "mssql"})
 
 
 def _default_reconcile_deletes(cfg) -> bool:
     """Mode-aware default for delete reconciliation (not a hardcode): OFF for
     log-based sources (they carry explicit DELETE events, and reconcile races the
     keymove), ON for snapshot sources (Oracle SCN watermark can't see deletes)."""
-    return getattr(cfg.source.dialect, "value", cfg.source.dialect) not in _LOG_BASED_DIALECTS
+    dialect = getattr(cfg.source.dialect, "value", cfg.source.dialect)
+    if dialect in _LOG_BASED_DIALECTS:
+        return False
+    mode = (getattr(getattr(cfg, "cdc", None), "mode", "auto") or "auto").strip().lower()
+    if dialect == "oracle" and mode == "logminer":
+        return False
+    return True
 
 
 def _txn_apply_enabled(cfg, caps) -> bool:
@@ -1076,6 +1183,19 @@ def extract_lag(cfg, ext: Extract) -> Optional[Dict[str, object]]:
                 ).lag()
             finally:
                 adapter.close()
+        if dialect is SourceDialect.MSSQL:
+            from .sources.mssql_cdc import MssqlCdcSource
+
+            try:
+                trailed = read_pos(_mssql_lsn_pos_file(cfg, ext.name))
+            except Exception:  # noqa: BLE001
+                trailed = None
+            adapter = build_source_adapter(cfg)
+            adapter.connect()
+            try:
+                return MssqlCdcSource(adapter, ext.schema, []).lag(trailed)
+            finally:
+                adapter.close()
         if dialect is SourceDialect.ORACLE:
             adapter = build_source_adapter(cfg)
             adapter.connect()
@@ -1083,7 +1203,9 @@ def extract_lag(cfg, ext: Extract) -> Optional[Dict[str, object]]:
                 # current_scn lives on the Oracle adapter only (not the ABC).
                 current_scn = int(getattr(adapter, "current_scn", lambda: 0)())
                 behind = (current_scn - ext.watermark) if current_scn else None
-                return {"mode": "scn", "watermark_scn": ext.watermark,
+                cdc_mode = (getattr(getattr(cfg, "cdc", None), "mode", "auto") or "auto").strip().lower()
+                lag_mode = "logminer" if cdc_mode == "logminer" else "scn"
+                return {"mode": lag_mode, "watermark_scn": ext.watermark,
                         "current_scn": current_scn, "scn_behind": behind}
             finally:
                 adapter.close()

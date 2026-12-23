@@ -795,7 +795,10 @@ def extract(name: str = typer.Argument(..., help="Extract (capture process) name
             purge_applied: bool = typer.Option(
                 False, "--purge-applied",
                 help="Delete fully-applied closed trail segments (never the active one, "
-                     "never past the apply cursor) to reclaim disk.")) -> None:
+                     "never past the apply cursor) to reclaim disk."),
+            mode: Optional[str] = typer.Option(
+                None, "--mode",
+                help="CDC capture mode override (auto|scn|logminer|binlog|logical|mssql_cdc|sqlite_diff).")) -> None:
     """Capture source changes into the named trail, or manage its lifecycle.
 
     Plain form captures; --refresh-tables adopts/snapshots new source tables;
@@ -819,9 +822,13 @@ def extract(name: str = typer.Argument(..., help="Extract (capture process) name
         for p in cast("list", r["purged_paths"]):
             console.print("  [dim]removed {}[/dim]".format(p))
         return
-    r = run_extract(cfg, name, refresh_tables=refresh_tables)
+    r = run_extract(cfg, name, refresh_tables=refresh_tables, mode=mode)
     if r.get("mode") == "binlog":
         label = "binlog since {}".format(r["since"])
+    elif r.get("mode") == "mssql_cdc":
+        label = "mssql cdc since {}".format(r["since"])
+    elif r.get("mode") == "logminer":
+        label = "logminer anchor" if r["since"] == 0 else "logminer since SCN {}".format(r["since"])
     elif r.get("mode") == "sqlite_diff":
         label = "full snapshot" if r["since"] == 0 else "sqlite diff since cycle {}".format(r["since"])
     elif r["since"] == 0:

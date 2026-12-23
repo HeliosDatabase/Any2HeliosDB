@@ -82,6 +82,18 @@ def _positive_timeout(value: object, key: str) -> int:
     return t
 
 
+_CDC_MODES = ("auto", "scn", "logminer", "binlog", "logical", "mssql_cdc", "sqlite_diff")
+
+
+def _cdc_mode(value: object) -> str:
+    mode = str(value or "auto").strip().lower()
+    if mode not in _CDC_MODES:
+        raise ConfigError(
+            "[cdc] mode must be one of {} (got {!r})".format(", ".join(_CDC_MODES), value)
+        )
+    return mode
+
+
 def _copy_format(value: object) -> str:
     fmt = str(value or "auto").strip().lower()
     if fmt not in ("auto", "binary", "text"):
@@ -146,6 +158,7 @@ def load_config(path: str) -> ProjectConfig:
         poison_max_per_run=int(cdc_d.get("poison_max_per_run", 25)),
         trail_rotate_mb=int(cdc_d.get("trail_rotate_mb", 256)),
         txn_apply=str(cdc_d.get("txn_apply", "auto")),
+        mode=_cdc_mode(cdc_d.get("mode", "auto")),
     )
     prx_d = d.get("proxy", {})
     proxy = ProxyConfig(

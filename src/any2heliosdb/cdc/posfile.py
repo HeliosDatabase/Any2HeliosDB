@@ -27,8 +27,9 @@ from ..errors import Any2HeliosError
 
 def _looks_like_pos(s: str) -> bool:
     """A binlog coordinate is ``<file>:<int-pos>`` (e.g. ``mysql-bin.000003:1547``);
-    a PostgreSQL LSN mirror is ``<hi>/<lo>`` hex. Accept either shape so a merely
-    truncated/garbage cursor is rejected while both real formats pass."""
+    a PostgreSQL LSN mirror is ``<hi>/<lo>`` hex; a SQL Server CDC LSN is
+    ``0x<hex>`` (up to 10 bytes / 20 hex chars). Accept any of those shapes so a
+    truncated/garbage cursor is rejected while all real formats pass."""
     file_part, colon, pos_part = s.rpartition(":")
     if colon and file_part and pos_part.isdigit():
         return True
@@ -37,6 +38,12 @@ def _looks_like_pos(s: str) -> bool:
         try:
             int(hi, 16)
             int(lo, 16)
+            return True
+        except ValueError:
+            return False
+    if s.startswith(("0x", "0X")) and 2 < len(s) <= 22:
+        try:
+            int(s[2:], 16)
             return True
         except ValueError:
             return False

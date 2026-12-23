@@ -2,9 +2,10 @@
 
 `a2h` ships a GoldenGate-style CDC spine: a symmetric **Extract → trail →
 Replicat** pipeline where capture and apply advance on their own durable cursors.
-v1 capture is Oracle **SCN-watermark**; the trail and replicat are
-source-agnostic, so log-based sources and HeliosDB-as-source drop in later without
-changing the apply side.
+v1 capture is Oracle **SCN-watermark**; log-based capture covers **MySQL binlog**,
+**PostgreSQL logical decoding (`test_decoding`)**, **Oracle LogMiner**, and
+**SQL Server native CDC (`mssql_cdc`)**, plus **SQLite snapshot-diff**. The trail
+and replicat are source-agnostic so all sources share the same durable apply spine.
 
 > **Target support.** CDC apply (`replicat`) is validated on **Stock PostgreSQL
 > (14–18)** and **HeliosDB-Nano (`>= 3.58.5`, recommended `v5.0.1`)** (with
@@ -659,9 +660,26 @@ primary-keyed rows against an atomically persisted hash state (`<output_dir>/tra
 emitting FK-ordered `I`/`U`/`D` records (`D` child-before-parent, `I`/`U` parent-before-child) with
 monotonic `[watermark, seq]` positions and per-cycle `txn_id` / `txn_end` tags.
 
+## Log-based capture — Oracle LogMiner & SQL Server CDC (v1.7.0)
+
+- **Oracle LogMiner (`[cdc] mode = "logminer"` or `a2h extract NAME --mode logminer`):**
+  Queries committed `INSERT`/`UPDATE`/`DELETE` redo via `DBMS_LOGMNR` / `V$LOGMNR_CONTENTS`
+  over plain `oracledb` SQL (requiring `ALTER DATABASE ADD SUPPLEMENTAL LOG DATA;`).
+  Anchors at `CURRENT_SCN` on first run, parses `SQL_REDO` (incl. `TO_DATE`, `TO_TIMESTAMP`,
+  `HEXTORAW`, `EMPTY_CLOB`/`EMPTY_BLOB`, and PK-move `before_key`), tags transactions with
+  `txn_id` + `txn_end`, tracks `<dbid>:<resetlogs_change#>` in `epoch.id`, and defaults
+  `reconcile_deletes` to OFF.
+- **SQL Server CDC (`mssql_cdc`, default for `source.dialect = "mssql"`):**
+  Reads `cdc.fn_cdc_get_all_changes_<capture_instance>(..., N'all update old')` after
+  verifying `sys.databases.is_cdc_enabled = 1` (`EXEC sys.sp_cdc_enable_db`). Pairs
+  `__$operation = 3` (before) + `4` (after) into `UPDATE` (with `before_key` on PK moves),
+  merges cross-table transactions by `(__$start_lsn, __$seqval, __$operation)`, persists
+  the LSN cursor atomically in `trail/<name>/mssql_lsn.pos`, and defaults
+  `reconcile_deletes` to OFF.
+
 ## v2 roadmap
 
 Built on the same Extract → trail → Replicat spine (trail + apply unchanged):
 
-- **More log-based sources** — Oracle LogMiner and SQL Server CDC (MySQL binlog
-  and the heterogeneous **migrate-back** targets are already done — see the README).
+- **Atomic keymove-bearing transactions** — superseding the per-record keymove
+  barrier for re-keyed-parent transactions (currently deferred to barrier apply).

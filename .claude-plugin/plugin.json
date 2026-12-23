@@ -1,7 +1,7 @@
 {
   "name": "any2heliosdb",
-  "description": "Zero-JVM, Apache-2.0 database migration toolkit and MCP server (Oracle, MySQL, PostgreSQL, SQL Server, SQLite -> HeliosDB-Nano v5.0.1-5.3, HeliosProxy v3.3.2, or stock PostgreSQL 14-18) with zero-rewrite PG/MySQL routine replay, CoW branch functional verification, SHA-256 parity diff, and durable CDC trails.",
-  "version": "1.6.0",
+  "description": "Zero-JVM, Apache-2.0 database migration toolkit and MCP server (Oracle, MySQL, PostgreSQL, SQL Server, SQLite -> HeliosDB-Nano v5.0.1-5.3, HeliosProxy v3.3.2, or stock PostgreSQL 14-18) with zero-rewrite PG/MySQL routine replay, CoW branch functional verification, Oracle LogMiner + SQL Server CDC, MCP 2026-07-28, and SHA-256 parity diff.",
+  "version": "1.7.0",
   "author": {
     "name": "HeliosDatabase"
   },

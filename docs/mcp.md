@@ -163,9 +163,9 @@ Role → permitted-tool matrix:
 
 ## Protocol, tool annotations & compact profile
 
-* **Protocol negotiation (`initialize`)** — supports `2025-06-18`,
-  `2025-03-26`, and `2024-11-05` (echoes a supported client revision or defaults
-  to `2025-06-18`).
+* **Protocol negotiation (`initialize` & `server/discover`)** — supports
+  stateless `2026-07-28` (`server/discover`), `2025-06-18`, `2025-03-26`, and
+  `2024-11-05` (echoes a supported client revision or defaults to `2025-06-18`).
 * **Tool annotations & strict schemas** — every tool advertises a `title`,
   standard MCP `annotations` (`readOnlyHint`, `destructiveHint`,
   `idempotentHint`, `openWorldHint`), and `"additionalProperties": false`
@@ -199,8 +199,8 @@ passwords, `proxy.admin_token`, and `llm.api_key`.
 ```
 
 Tool-specific arguments: `migrate`/`load` accept `parallelism`, `batch_size`,
-`drop_existing`; `test_data` accepts `sample`; `extract`/`replicat` require
-`name` (`replicat` also accepts `reconcile_deletes`); `wizard` accepts `output`.
+`drop_existing`; `test_data` accepts `sample`; `extract`/`replicat` require `name` (`extract` also accepts `mode`, `refresh_tables`,
+`drop`, `purge_trail`, `purge_applied`; `replicat` also accepts `reconcile_deletes`); `wizard` accepts `output`.
 `export` and `test_index` take only the config (path or inline). `export`
 returns the entire DDL (and `.review.sql` companion) as text in one
 response — for very large schemas (thousands of tables) expect a

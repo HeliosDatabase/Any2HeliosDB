@@ -105,7 +105,7 @@ _CONFIG_PROP: Dict[str, Dict[str, Any]] = {
     "source": {"type": "object", "description": "Inline [source] config block."},
     "target": {"type": "object", "description": "Inline [target] config block."},
     "options": {"type": "object", "description": "Inline [options] config block."},
-    "cdc": {"type": "object", "description": "Inline [cdc] tuning block (capture_batch, "
+    "cdc": {"type": "object", "description": "Inline [cdc] tuning block (mode, capture_batch, "
             "apply_batch, poison_retries, poison_max_per_run, trail_rotate_mb, txn_apply)."},
     "proxy": {"type": "object", "description": "Inline [proxy] HeliosProxy admin & sharding block."},
     "llm": {"type": "object", "description": "Inline [llm] procedural rewrite model block."},
@@ -759,7 +759,15 @@ def _h_extract(args: Dict[str, Any]) -> Dict[str, Any]:
         r = purge_applied_segments(cfg, name)
         r["ok"] = True
         return r
-    r = run_extract(cfg, name, refresh_tables=bool(args.get("refresh_tables")))
+    if args.get("mode") is not None:
+        r = run_extract(
+            cfg,
+            name,
+            refresh_tables=bool(args.get("refresh_tables")),
+            mode=str(args["mode"]),
+        )
+    else:
+        r = run_extract(cfg, name, refresh_tables=bool(args.get("refresh_tables")))
     r["ok"] = True
     return r
 
@@ -983,6 +991,10 @@ def build_catalog(profile: str = "full") -> "ToolRegistry":
         "type": "boolean",
         "description": ("Delete fully-applied closed trail segments (never the active one, "
                         "never past the apply cursor) to reclaim disk.")}
+    extract_props["mode"] = {
+        "type": "string",
+        "enum": ["auto", "scn", "logminer", "binlog", "logical", "mssql_cdc", "sqlite_diff"],
+        "description": "Optional CDC capture mode override (e.g. 'logminer' for Oracle LogMiner)."}
     reg.add(Tool("extract", Role.ADMIN,
                  "Capture source changes into the named CDC trail, or manage its lifecycle "
                  "(refresh_tables / drop / purge_applied).",

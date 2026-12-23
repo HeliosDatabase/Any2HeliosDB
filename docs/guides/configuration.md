@@ -103,6 +103,7 @@ accept the defaults.
 
 | Field | Type | Default | Notes |
 |---|---|---|---|
+| `mode` | str | `"auto"` | Capture mode override: `"auto"` (dialect default: Oracle → `scn`, MySQL → `binlog`, PostgreSQL → `logical`, MSSQL → `mssql_cdc`, SQLite → `sqlite_diff`), `"scn"`, `"logminer"`, `"binlog"`, `"logical"`, `"mssql_cdc"`, or `"sqlite_diff"`. |
 | `capture_batch` | int | `50000` | Max change events one `extract` cycle pulls from a **log-based** source (PostgreSQL logical peek `upto_nchanges` / MySQL binlog event stop). The server-side cursor (slot LSN / binlog pos) only advances past what was captured, so anything beyond the cap is picked up next cycle. `0` = no cap (the pre-tier-2 unbounded behaviour). Does not apply to the Oracle SCN-watermark scan. **PostgreSQL caveat:** the cap is checked at transaction boundaries, so it bounds the backlog of *committed transactions* — one huge transaction is still materialized whole. |
 | `apply_batch` | int | `10000` | Max trail **lines** the `replicat` reads and applies per bounded chunk, advancing the apply cursor per chunk. The keymove barrier composes — each keymove is still flushed alone within its chunk. Also the surplus-key delete batch size for delete reconciliation, and the buffer size for `--refresh-tables` snapshot appends. `0` = read the whole slice at once (pre-tier-2 behaviour). |
 | `poison_retries` | int | `3` | How many times the replicat retries a single failing **non-keymove** record before moving it to `dead_letter.jsonl` (beside the trail) and advancing past it, so one bad record can't wedge replication forever. Before parking a record the replicat `ping()`s the target and re-raises (cursor unmoved) if it is unreachable — a transient outage never dead-letters the backlog. `0` disables the policy — a failing record raises, as before. **Keymoves are never dead-lettered** (skipping one diverges key state); a keymove failure always fails closed. |
@@ -112,6 +113,7 @@ accept the defaults.
 
 ```toml
 [cdc]
+mode = "auto"
 capture_batch = 50000
 apply_batch = 10000
 poison_retries = 3
