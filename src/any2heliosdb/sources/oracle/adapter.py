@@ -17,6 +17,7 @@ overrides.
 """
 from __future__ import annotations
 
+import datetime as _dt
 import logging
 import math
 import re
@@ -27,6 +28,7 @@ from ...core.catalog_model import (
     Column,
     Constraint,
     ConstraintKind,
+    DataTypeKind,
     ForeignKey,
     Index,
     IndexColumn,
@@ -112,6 +114,8 @@ def _reconstruct_source_type(
                 return "NUMBER({},{})".format(data_precision, data_scale)
             return "NUMBER({})".format(data_precision)
         return "NUMBER"
+    if dt == "FLOAT" and data_precision is not None:
+        return "FLOAT({})".format(data_precision)
     if dt == "RAW":
         return "RAW({})".format(data_length or 1)
     return dt  # DATE, TIMESTAMP(6) [WITH TIME ZONE], CLOB, BLOB, etc. are self-describing
@@ -162,6 +166,7 @@ class OracleAdapter(SourceAdapter):
         import oracledb  # lazy
 
         oracledb.defaults.fetch_lobs = False  # CLOB->str, BLOB->bytes
+        oracledb.defaults.fetch_decimals = True  # NUMBER -> Decimal (no float rounding, A2H-47)
         # Thick mode (Oracle Instant Client). Required for servers that mandate
         # Native Network Encryption / Data Integrity — thin mode raises DPY-3001.
         if self.dsn.thick or os.environ.get("A2H_ORACLE_THICK"):
@@ -543,7 +548,17 @@ class OracleAdapter(SourceAdapter):
         arraysize: int = 1000,
     ) -> Iterator[Tuple]:
         owner = (table.schema or self.default_schema()).upper()
-        col_list = ", ".join(_oid(c) for c in columns)
+        col_by_name = {c.name.upper(): c for c in table.columns}
+        tstz_indices = {
+            idx
+            for idx, c in enumerate(columns)
+            if (col_by_name.get(c.upper()) is not None
+                and col_by_name[c.upper()].data_type.kind is DataTypeKind.TIMESTAMPTZ)
+        }
+        col_list = ", ".join(
+            "SYS_EXTRACT_UTC({0}) AS {0}".format(_oid(c)) if idx in tstz_indices else _oid(c)
+            for idx, c in enumerate(columns)
+        )
         base = "SELECT {} FROM {}".format(col_list, quote_oracle(owner, table.name))
         tail = " WHERE {}".format(where) if where else ""
         cur = self.conn.cursor()
@@ -567,6 +582,14 @@ class OracleAdapter(SourceAdapter):
                 if not batch:
                     break
                 for row in batch:
-                    yield tuple(row)
+                    if tstz_indices:
+                        mut = list(row)
+                        for idx in tstz_indices:
+                            val = mut[idx]
+                            if isinstance(val, _dt.datetime) and val.tzinfo is None:
+                                mut[idx] = val.replace(tzinfo=_dt.timezone.utc)
+                        yield tuple(mut)
+                    else:
+                        yield tuple(row)
         finally:
             cur.close()

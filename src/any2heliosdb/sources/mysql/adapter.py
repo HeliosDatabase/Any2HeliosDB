@@ -47,10 +47,10 @@ def quote_mysql(db: str, name: str) -> str:
 
 
 def _clean_coltype(column_type: str) -> str:
-    # COLUMN_TYPE carries length/precision (e.g. 'varchar(100)', 'decimal(10,2)',
-    # 'tinyint(1)', 'int unsigned'); strip the unsigned/zerofill attributes so the
-    # type map matches, but keep the parenthesised size.
-    return column_type.replace(" unsigned", "").replace(" zerofill", "").strip()
+    # Keep length/precision AND ``unsigned`` so the type map widens unsigned
+    # integers accurately (SMALLINT UNSIGNED -> INTEGER, INT UNSIGNED -> BIGINT,
+    # BIGINT UNSIGNED -> NUMERIC(20,0)); strip only ``zerofill``.
+    return column_type.replace(" zerofill", "").strip()
 
 
 def _default(raw: object) -> Optional[str]:
@@ -387,6 +387,13 @@ class MySQLAdapter(SourceAdapter):
         sql = "SELECT {} FROM {}".format(col_list, quote_mysql(db, table.name))
         if where:
             sql += " WHERE {}".format(where)
+        col_by_name = {c.name.lower(): c for c in table.columns}
+        bit1_indices = {
+            idx
+            for idx, c in enumerate(columns)
+            if (col_by_name.get(c.lower()) is not None
+                and (col_by_name[c.lower()].source_type or "").strip().lower() in ("bit(1)", "bit"))
+        }
         cur = self.conn.cursor(pymysql.cursors.SSCursor)  # server-side streaming
         try:
             cur.execute(sql)
@@ -395,6 +402,22 @@ class MySQLAdapter(SourceAdapter):
                 if not batch:
                     break
                 for row in batch:
-                    yield tuple(row)
+                    if bit1_indices:
+                        mut = list(row)
+                        for idx in bit1_indices:
+                            val = mut[idx]
+                            if isinstance(val, (bytes, bytearray, memoryview)):
+                                raw = val.tobytes() if isinstance(val, memoryview) else bytes(val)
+                                if len(raw) == 1 and raw[0] in (0, 1):
+                                    mut[idx] = bool(raw[0])
+                                else:
+                                    raise ValueError(
+                                        "MySQL BIT(1) column '{}' held unexpected bytes {!r}".format(
+                                            columns[idx], raw
+                                        )
+                                    )
+                        yield tuple(mut)
+                    else:
+                        yield tuple(row)
         finally:
             cur.close()

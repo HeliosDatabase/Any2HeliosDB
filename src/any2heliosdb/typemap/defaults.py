@@ -62,7 +62,14 @@ def map_oracle_type(src: str) -> DataType:
         return DataType.varchar(_len(u, 255))
     if u.startswith("NCHAR") or u.startswith("CHAR"):
         return DataType.char(_len(u, 1))
-    if u.startswith("FLOAT") or u == "BINARY_FLOAT":
+    if u.startswith("FLOAT"):
+        # Bare Oracle FLOAT is FLOAT(126) -> exact NUMERIC; FLOAT(p<=53) -> 8-byte
+        # DOUBLE PRECISION (A2H-47, A2H-84).
+        if _params(u) is None:
+            return DataType(K.NUMERIC)
+        p, _s = _pscale(u, default_p=126, default_s=0)
+        return DataType.of(K.DOUBLE_PRECISION) if p <= 53 else DataType(K.NUMERIC)
+    if u == "BINARY_FLOAT":
         return DataType.of(K.REAL)
     if u == "BINARY_DOUBLE":
         return DataType.of(K.DOUBLE_PRECISION)
@@ -90,38 +97,52 @@ def map_oracle_type(src: str) -> DataType:
 
 def map_mysql_type(src: str) -> DataType:
     u = src.upper().strip()
-    if u == "TINYINT(1)" or u in ("BOOLEAN", "BOOL"):
+    is_unsigned = bool(re.search(r"\bUNSIGNED\b", u))
+    base_u = re.sub(r"\b(?:UNSIGNED|ZEROFILL)\b", "", u).strip()
+    base_u = re.sub(r"\s+", " ", base_u)
+    if base_u == "TINYINT(1)" or base_u in ("BOOLEAN", "BOOL"):
         return DataType.of(K.BOOLEAN)
-    if u.startswith("DECIMAL") or u.startswith("NUMERIC"):
-        p, s = _pscale(u)
+    if base_u == "BIT" or base_u.startswith("BIT("):
+        width = _len(base_u, 1) if _params(base_u) is not None else 1
+        if width == 1:
+            return DataType.of(K.BOOLEAN)
+        return DataType(K.CUSTOM, custom="BIT({})".format(width))
+    if base_u.startswith("DECIMAL") or base_u.startswith("NUMERIC"):
+        p, s = _pscale(base_u)
         return DataType.numeric(p, s)
-    if u.startswith("VARCHAR"):
-        return DataType.varchar(_len(u, 255))
-    if u.startswith("CHAR"):
-        return DataType.char(_len(u, 1))
-    if u == "TINYINT" or u == "SMALLINT" or u == "YEAR":
+    if base_u.startswith("VARCHAR"):
+        return DataType.varchar(_len(base_u, 255))
+    if base_u.startswith("CHAR"):
+        return DataType.char(_len(base_u, 1))
+    if base_u.startswith("TINYINT") or base_u == "YEAR":
         return DataType.of(K.SMALLINT)
-    if u in ("MEDIUMINT", "INT", "INTEGER"):
-        return DataType.of(K.INTEGER)
-    if u == "BIGINT":
-        return DataType.of(K.BIGINT)
-    if u == "FLOAT":
+    if base_u.startswith("SMALLINT"):
+        return DataType.of(K.INTEGER if is_unsigned else K.SMALLINT)
+    if base_u.startswith("MEDIUMINT") or base_u.startswith("INTEGER") or base_u.startswith("INT"):
+        return DataType.of(K.BIGINT if is_unsigned else K.INTEGER)
+    if base_u.startswith("BIGINT"):
+        return DataType.numeric(20, 0) if is_unsigned else DataType.of(K.BIGINT)
+    if base_u.startswith("FLOAT"):
         return DataType.of(K.REAL)
-    if u in ("DOUBLE", "DOUBLE PRECISION", "REAL"):
+    if base_u.startswith("DOUBLE") or base_u == "REAL":
         return DataType.of(K.DOUBLE_PRECISION)
-    if u in ("TEXT", "TINYTEXT", "MEDIUMTEXT", "LONGTEXT"):
+    if base_u in ("TEXT", "TINYTEXT", "MEDIUMTEXT", "LONGTEXT"):
         return DataType.of(K.TEXT)
-    if u in ("BLOB", "TINYBLOB", "MEDIUMBLOB", "LONGBLOB", "BINARY", "VARBINARY"):
+    if (
+        base_u in ("BLOB", "TINYBLOB", "MEDIUMBLOB", "LONGBLOB")
+        or base_u.startswith("BINARY")
+        or base_u.startswith("VARBINARY")
+    ):
         return DataType.of(K.BYTEA)
-    if u == "DATE":
+    if base_u == "DATE":
         return DataType.of(K.DATE)
-    if u == "TIME":
+    if base_u == "TIME" or base_u.startswith("TIME("):
         return DataType.of(K.TIME)
-    if u in ("DATETIME", "TIMESTAMP"):
+    if base_u.startswith("DATETIME") or base_u.startswith("TIMESTAMP"):
         return DataType.of(K.TIMESTAMP)
-    if u == "JSON":
+    if base_u == "JSON":
         return DataType.of(K.JSONB)
-    if u.startswith("ENUM") or u.startswith("SET"):
+    if base_u.startswith("ENUM") or base_u.startswith("SET"):
         return DataType.of(K.TEXT)
     return DataType(K.CUSTOM, custom=src)
 
@@ -149,15 +170,15 @@ def map_mssql_type(src: str) -> DataType:
         return DataType.of(K.REAL)
     if u == "FLOAT":
         return DataType.of(K.DOUBLE_PRECISION)
-    if u in ("BINARY", "VARBINARY", "VARBINARY(MAX)", "IMAGE") or u.startswith("VARBINARY"):
+    if u in ("IMAGE", "ROWVERSION", "TIMESTAMP") or u.startswith("BINARY") or u.startswith("VARBINARY"):
         return DataType.of(K.BYTEA)
     if u == "DATE":
         return DataType.of(K.DATE)
-    if u == "TIME":
+    if u == "TIME" or u.startswith("TIME("):
         return DataType.of(K.TIME)
-    if u in ("DATETIME", "DATETIME2", "SMALLDATETIME"):
+    if u.startswith("DATETIME2") or u in ("DATETIME", "SMALLDATETIME"):
         return DataType.of(K.TIMESTAMP)
-    if u == "DATETIMEOFFSET":
+    if u.startswith("DATETIMEOFFSET"):
         return DataType.of(K.TIMESTAMPTZ)
     if u == "BIT":
         return DataType.of(K.BOOLEAN)
@@ -175,9 +196,8 @@ def map_postgresql_type(src: str) -> DataType:
     u = raw_src.upper()
     if u.startswith("VARCHAR") or u.startswith("CHARACTER VARYING"):
         if _params(u) is None:
-            # Unbounded varchar (no declared length): leave length unset so the
-            # emitter can avoid pinning an arbitrary width that might truncate.
-            return DataType(K.VARCHAR)
+            # Unbounded PostgreSQL varchar -> TEXT (DataType(VARCHAR) rendered as VARCHAR(255)).
+            return DataType.of(K.TEXT)
         return DataType.varchar(_len(u, 255))
     if u.startswith("CHAR") or u.startswith("CHARACTER"):
         return DataType.char(_len(u, 1))
@@ -247,7 +267,8 @@ def map_sqlite_type(src: str) -> DataType:
     if u in ("SMALLINT", "INT2", "TINYINT"):
         return DataType.of(K.SMALLINT)
     if u in ("INTEGER", "INT", "INT4", "MEDIUMINT"):
-        return DataType.of(K.INTEGER)
+        # SQLite integers can store 64-bit signed values regardless of declared width (A2H-06, A2H-84).
+        return DataType.of(K.BIGINT)
     if u.startswith(("VARCHAR", "NVARCHAR", "CHARACTER VARYING")):
         return DataType.varchar(_len(u, 255)) if _params(u) is not None else DataType(K.VARCHAR)
     if u.startswith(("NCHAR", "CHAR", "CHARACTER")):
@@ -256,9 +277,10 @@ def map_sqlite_type(src: str) -> DataType:
         return DataType.of(K.TEXT)
     if u in ("BLOB", "BYTEA", "BINARY") or u.startswith("VARBINARY"):
         return DataType.of(K.BYTEA)
-    if u in ("REAL", "FLOAT4"):
+    if u == "FLOAT4":
         return DataType.of(K.REAL)
-    if u in ("DOUBLE", "DOUBLE PRECISION", "FLOAT", "FLOAT8"):
+    if u in ("REAL", "DOUBLE", "DOUBLE PRECISION", "FLOAT", "FLOAT8"):
+        # SQLite REAL is an 8-byte IEEE-754 float (A2H-48, A2H-84).
         return DataType.of(K.DOUBLE_PRECISION)
     if u.startswith(("DECIMAL", "NUMERIC")):
         if _params(u) is None:

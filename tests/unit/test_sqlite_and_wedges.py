@@ -94,7 +94,8 @@ def test_map_sqlite_type_and_adapter_introspection_and_stream(tmp_path):
     assert map_sqlite_type("NUMERIC(12, 3)").sql() == "NUMERIC(12, 3)"
     assert map_sqlite_type("NVARCHAR(80)").sql() == "VARCHAR(80)"
     assert map_sqlite_type("BLOB").kind is DataTypeKind.BYTEA
-    assert map_sqlite_type("INT").kind is DataTypeKind.INTEGER
+    assert map_sqlite_type("INT").kind is DataTypeKind.BIGINT
+    assert map_sqlite_type("REAL").kind is DataTypeKind.DOUBLE_PRECISION
     assert map_sqlite_type("").kind is DataTypeKind.TEXT
 
     db = str(tmp_path / "app.sqlite")

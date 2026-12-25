@@ -497,7 +497,7 @@ def _reconcile_user_type(
         _exec_optional_ddl(target, ut.definition, in_txn=in_txn)
         return "created"
 
-    if not rows:
+    if not rows or len(rows[0]) < 5:
         _exec_optional_ddl(target, ut.definition, in_txn=in_txn)
         return "created"
 

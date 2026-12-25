@@ -213,6 +213,54 @@ def _target_rows(
     return sorted(rows, key=lambda r: _pk_sort_key(r, pk_idx))
 
 
+def _target_rows_for_keys(
+    target: TargetDriver,
+    table: Table,
+    columns: Sequence[str],
+    pk_cols: Sequence[str],
+    key_tuples: Sequence[Sequence[object]],
+    preserve_case: bool,
+    *,
+    render_literal,
+    quote_ident_fn=None,
+    quote_table_fn=None,
+    chunk_size: int = 200,
+) -> List[Tuple]:
+    """Fetch target rows matching the exact sampled source *key_tuples* (A2H-46).
+
+    Avoids sorting the target table by a potentially different collation (and
+    avoids ``COLLATE "C"`` index loss on ``en_US`` databases). Batches lookups
+    into chunks of *chunk_size*.
+    """
+    if not key_tuples:
+        return []
+    qi = quote_ident_fn or (lambda c: _ident(c, preserve_case))
+    qt = quote_table_fn(table.target_name(preserve_case)) if quote_table_fn else _table(table, preserve_case)
+    cols_sql = ", ".join(qi(c) for c in columns)
+    col_by_name = {c.name: c.data_type for c in table.columns}
+    pk_types = [col_by_name.get(kc) for kc in pk_cols]
+    pk_q = [qi(kc) for kc in pk_cols]
+    rows: List[Tuple] = []
+    step = max(1, int(chunk_size))
+    for off in range(0, len(key_tuples), step):
+        batch = key_tuples[off : off + step]
+        if len(pk_cols) == 1:
+            lits = ", ".join(render_literal(kt[0], pk_types[0]) for kt in batch)
+            where = "{} IN ({})".format(pk_q[0], lits)
+        else:
+            clauses = []
+            for kt in batch:
+                cond = " AND ".join(
+                    "{} = {}".format(qcol, render_literal(val, ctype))
+                    for qcol, val, ctype in zip(pk_q, kt, pk_types)
+                )
+                clauses.append("({})".format(cond))
+            where = " OR ".join(clauses)
+        rows.extend(target.query("SELECT {} FROM {} WHERE {}".format(cols_sql, qt, where)))
+    pk_idx = [columns.index(c) for c in pk_cols]
+    return sorted(rows, key=lambda r: _pk_sort_key(r, pk_idx))
+
+
 def _sql_literal(v: object) -> Optional[str]:
     """Render a sampled value as a portable SQL literal, or None to skip it.
 

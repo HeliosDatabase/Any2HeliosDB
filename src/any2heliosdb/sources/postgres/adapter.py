@@ -151,6 +151,18 @@ class PostgresAdapter(SourceAdapter):
             self._conn = psycopg.connect(**kw)
             # Text-format params keep extraction portable across PG-wire servers.
             self._conn.prepare_threshold = None
+            # Read json (114), jsonb (3802), and interval (1186) as raw text so
+            # large JSON numbers, JSON null vs SQL NULL, and calendar intervals
+            # ('1 mon', '1 year') survive verbatim instead of passing through
+            # Python dict/float/timedelta (A2H-51, A2H-48).
+            if hasattr(self._conn, "adapters"):
+                try:
+                    from psycopg.types.string import TextLoader
+
+                    for _oid in (114, 3802, 1186):
+                        self._conn.adapters.register_loader(_oid, TextLoader)
+                except Exception:  # noqa: BLE001
+                    pass
             # Disable row-level security filtering like pg_dump so a restricted
             # role fails loudly with BYPASSRLS guidance instead of silently
             # migrating only visible rows (A2H-X04). Ignore only unsupported

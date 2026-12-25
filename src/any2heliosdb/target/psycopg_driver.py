@@ -37,7 +37,61 @@ _BINARY_SAFE_OIDS = frozenset({
     1700,  # numeric
     2950,  # uuid
 })
+# OIDs that must stay on text COPY even when copy_format='binary' so precision,
+# JSON null vs SQL NULL, and calendar intervals are preserved verbatim (A2H-51, A2H-48).
+_TEXT_ONLY_OIDS = frozenset({
+    114,   # json
+    3802,  # jsonb
+    1186,  # interval
+})
 _BULK_DML_BATCH = 250
+
+
+def _coerce_bool_strict(v: object) -> object:
+    if isinstance(v, bool):
+        return v
+    if isinstance(v, (bytes, bytearray, memoryview)):
+        raw = v.tobytes() if isinstance(v, memoryview) else bytes(v)
+        if len(raw) == 1 and raw[0] in (0, 1):
+            return bool(raw[0])
+        raise ValueError(
+            "cannot coerce bytes {!r} to BOOLEAN (expected single byte 0x00 or 0x01)".format(raw)
+        )
+    if isinstance(v, int):
+        if v in (0, 1):
+            return bool(v)
+        raise ValueError(
+            "cannot coerce integer {} to BOOLEAN (expected 0 or 1; override column to "
+            "SMALLINT/INTEGER if it stores non-boolean codes)".format(v)
+        )
+    if isinstance(v, str):
+        low = v.strip().lower()
+        if low in ("t", "true", "1", "y", "yes"):
+            return True
+        if low in ("f", "false", "0", "n", "no"):
+            return False
+    return v
+
+
+def _coerce_text_value(v: object, oid: int) -> object:
+    """Validate/coerce one cell value for text COPY using the target column OID."""
+    if v is None:
+        return None
+    if oid == 16:
+        return _coerce_bool_strict(v)
+    if oid in (25, 1042, 1043):
+        if isinstance(v, (bytes, bytearray, memoryview)):
+            raise ValueError(
+                "refusing to coerce binary bytes to text column (oid={}); "
+                "map column to BYTEA or decode explicitly".format(oid)
+            )
+        if isinstance(v, (list, tuple)):
+            return _pg_array_literal(v)
+        return v
+    if oid in (114, 3802):
+        if isinstance(v, (dict, list)):
+            return json.dumps(v)
+    return v
 
 
 def _coerce_binary_value(v: object, oid: int) -> object:
@@ -45,17 +99,7 @@ def _coerce_binary_value(v: object, oid: int) -> object:
     if v is None:
         return None
     if oid == 16:
-        if isinstance(v, bool):
-            return v
-        if isinstance(v, int):
-            return bool(v)
-        if isinstance(v, str):
-            low = v.strip().lower()
-            if low in ("t", "true", "1", "y", "yes"):
-                return True
-            if low in ("f", "false", "0", "n", "no"):
-                return False
-        return v
+        return _coerce_bool_strict(v)
     if oid == 17:
         if isinstance(v, memoryview):
             return v.tobytes()
@@ -79,11 +123,18 @@ def _coerce_binary_value(v: object, oid: int) -> object:
             return Decimal(v)
         return v
     if oid in (25, 1042, 1043):
+        if isinstance(v, (bytes, bytearray, memoryview)):
+            raise ValueError(
+                "refusing to coerce binary bytes to text column (oid={}); "
+                "map column to BYTEA or decode explicitly".format(oid)
+            )
         if isinstance(v, (list, tuple)):
             return _pg_array_literal(v)
         if isinstance(v, str):
             return v
         return str(v)
+    if oid in (114, 3802) and isinstance(v, (dict, list)):
+        return json.dumps(v)
     if oid == 2950 and isinstance(v, str):
         try:
             return _uuid.UUID(v)
@@ -377,11 +428,15 @@ class PsycopgDriver(TargetDriver):
         if self.copy_format == "text":
             return False, None
         if self.copy_format == "binary":
-            return True, self._probe_copy_oids(cur, qt, cols, ncols)
+            oids = self._probe_copy_oids(cur, qt, cols, ncols)
+            if oids and any(oid in _TEXT_ONLY_OIDS for oid in oids):
+                return False, oids
+            return True, oids
         if self.capabilities.copy_binary:
             oids = self._probe_copy_oids(cur, qt, cols, ncols)
             if oids and all(oid in _BINARY_SAFE_OIDS for oid in oids):
                 return True, oids
+            return False, oids
         return False, None
 
     def _copy_into_cursor(
@@ -399,9 +454,17 @@ class PsycopgDriver(TargetDriver):
         n = 0
         with cur.copy(stmt) as cp:
             if use_binary and oids and hasattr(cp, "set_types"):
-                cp.set_types(oids)
+                # Map bpchar (1042) to text (25): psycopg 3 has no binary writer for
+                # bpchar, and binary COPY carries no type OIDs on the wire (A2H-51).
+                cp.set_types([25 if oid == 1042 else oid for oid in oids])
             for r in rows:
-                row_t = _coerce_binary_row(tuple(r), oids) if (use_binary and oids) else tuple(r)
+                t = tuple(r)
+                if use_binary and oids:
+                    row_t = _coerce_binary_row(t, oids)
+                elif oids:
+                    row_t = tuple(_coerce_text_value(val, oid) for val, oid in zip(t, oids))
+                else:
+                    row_t = t
                 cp.write_row(row_t)
                 n += 1
         return n

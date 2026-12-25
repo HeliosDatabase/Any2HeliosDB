@@ -9,19 +9,22 @@ from __future__ import annotations
 
 import datetime as _dt
 import json
+import math
 import xml.etree.ElementTree as ET
 from dataclasses import asdict, dataclass, field
 from decimal import Decimal
-from typing import TYPE_CHECKING, Any, List, Optional, Sequence, Tuple
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Tuple
 
-from ..core.catalog_model import Table, order_tables_by_fk
-from ..core.identifiers import quote_table as _quote_table, render_ident as _ident
+from ..core.catalog_model import DataType, DataTypeKind, Table, order_tables_by_fk
+from ..core.identifiers import fold as _fold, quote_table as _quote_table, render_ident as _ident
+from ..target.mysql_driver import mysql_ident
 from .data import (
     _column_names,
+    _pg_array_literal,
     _pk_sort_key,
     _source_rows,
-    _table,
     _target_rows,
+    _target_rows_for_keys,
     row_checksum,
 )
 from .structure import run_test
@@ -46,6 +49,8 @@ class TableDiff:
     passed: bool = True
     note: str = ""
     repair_statements: int = 0
+    truncated: bool = False
+    omitted_drifts: int = 0
 
 
 @dataclass
@@ -72,21 +77,103 @@ def _json_safe(v: object) -> Any:
     return str(v)
 
 
-def _sql_literal(v: object) -> str:
+def _escape_mysql_str(s: str) -> str:
+    return (
+        s.replace("\\", "\\\\")
+        .replace("'", "\\'")
+        .replace("\x00", "\\0")
+        .replace("\n", "\\n")
+        .replace("\r", "\\r")
+        .replace("\x1a", "\\Z")
+    )
+
+
+def _q_ident(name: str, preserve_case: bool, dialect: str) -> str:
+    if dialect == "mysql":
+        return mysql_ident(_fold(name, preserve_case))
+    return _ident(name, preserve_case)
+
+
+def _q_table(table: Table, preserve_case: bool, dialect: str) -> str:
+    tn = table.target_name(preserve_case)
+    if dialect == "mysql":
+        return ".".join(mysql_ident(p) for p in tn.split("."))
+    return _quote_table(tn)
+
+
+def _sql_literal(
+    v: object,
+    col_type: Optional[DataType] = None,
+    dialect: str = "postgres",
+) -> str:
     if v is None:
         return "NULL"
     if isinstance(v, bool):
         return "TRUE" if v else "FALSE"
-    if isinstance(v, (int, float, Decimal)):
+    if isinstance(v, float):
+        if math.isnan(v) or math.isinf(v):
+            tok = "NaN" if math.isnan(v) else ("Infinity" if v > 0 else "-Infinity")
+            if dialect == "mysql":
+                raise ValueError("MySQL does not support non-finite float literal {}".format(tok))
+            cast = col_type.sql() if (col_type and col_type.kind in (DataTypeKind.REAL, DataTypeKind.DOUBLE_PRECISION, DataTypeKind.NUMERIC, DataTypeKind.DECIMAL)) else "double precision"
+            return "'{}'::{}".format(tok, cast.lower())
+        return str(v)
+    if isinstance(v, Decimal):
+        if not v.is_finite():
+            tok = "NaN" if v.is_nan() else ("Infinity" if v > 0 else "-Infinity")
+            if dialect == "mysql":
+                raise ValueError("MySQL does not support non-finite Decimal literal {}".format(tok))
+            cast = col_type.sql() if (col_type and col_type.kind in (DataTypeKind.NUMERIC, DataTypeKind.DECIMAL, DataTypeKind.REAL, DataTypeKind.DOUBLE_PRECISION)) else "numeric"
+            return "'{}'::{}".format(tok, cast.lower())
+        return str(v)
+    if isinstance(v, int):
         return str(v)
     if isinstance(v, (bytes, bytearray, memoryview)):
         raw = v.tobytes() if isinstance(v, memoryview) else bytes(v)
+        if dialect == "mysql":
+            return "X'{}'".format(raw.hex())
         return "E'\\\\x{}'::bytea".format(raw.hex())
+    if isinstance(v, dict):
+        s = json.dumps(v)
+        if dialect == "mysql":
+            return "'{}'".format(_escape_mysql_str(s))
+        esc = s.replace("'", "''")
+        if col_type and col_type.kind is DataTypeKind.JSONB:
+            return "'{}'::jsonb".format(esc)
+        if col_type and col_type.kind is DataTypeKind.JSON:
+            return "'{}'::json".format(esc)
+        return "'{}'".format(esc)
+    if isinstance(v, (list, tuple)):
+        if col_type and col_type.kind in (DataTypeKind.JSON, DataTypeKind.JSONB):
+            s = json.dumps(v)
+            if dialect == "mysql":
+                return "'{}'".format(_escape_mysql_str(s))
+            return "'{}'::{}".format(s.replace("'", "''"), col_type.kind.value)
+        if dialect == "mysql":
+            return "'{}'".format(_escape_mysql_str(json.dumps(v)))
+        arr = _pg_array_literal(v).replace("'", "''")
+        if col_type and col_type.kind is DataTypeKind.ARRAY:
+            return "'{}'::{}".format(arr, col_type.sql().lower())
+        return "'{}'".format(arr)
     if isinstance(v, _dt.datetime):
-        return "'{}'".format(v.isoformat(sep=" ").replace("'", "''"))
+        s = v.isoformat(sep=" ")
+        return "'{}'".format(_escape_mysql_str(s) if dialect == "mysql" else s.replace("'", "''"))
     if isinstance(v, (_dt.date, _dt.time)):
-        return "'{}'".format(v.isoformat().replace("'", "''"))
-    return "'{}'".format(str(v).replace("'", "''"))
+        s = v.isoformat()
+        return "'{}'".format(_escape_mysql_str(s) if dialect == "mysql" else s.replace("'", "''"))
+    s = str(v)
+    if dialect == "mysql":
+        return "'{}'".format(_escape_mysql_str(s))
+    esc = s.replace("'", "''")
+    if col_type and col_type.kind is DataTypeKind.JSONB:
+        return "'{}'::jsonb".format(esc)
+    if col_type and col_type.kind is DataTypeKind.JSON:
+        return "'{}'::json".format(esc)
+    return "'{}'".format(esc)
+
+
+def _col_types(table: Table) -> Dict[str, DataType]:
+    return {c.name: c.data_type for c in table.columns}
 
 
 def _render_upsert(
@@ -95,16 +182,27 @@ def _render_upsert(
     pk_cols: Sequence[str],
     row: Sequence[object],
     preserve_case: bool,
+    dialect: str = "postgres",
 ) -> str:
-    qt = _table(table, preserve_case)
-    col_sql = ", ".join(_ident(c, preserve_case) for c in columns)
-    val_sql = ", ".join(_sql_literal(v) for v in row)
-    pk_sql = ", ".join(_ident(c, preserve_case) for c in pk_cols)
+    ctypes = _col_types(table)
+    qt = _q_table(table, preserve_case, dialect)
+    col_sql = ", ".join(_q_ident(c, preserve_case, dialect) for c in columns)
+    val_sql = ", ".join(_sql_literal(v, ctypes.get(c), dialect=dialect) for c, v in zip(columns, row))
     pk_set = set(pk_cols)
     non_pk = [c for c in columns if c not in pk_set]
+    if dialect == "mysql":
+        if non_pk:
+            sets = ", ".join(
+                "{0} = VALUES({0})".format(_q_ident(c, preserve_case, dialect)) for c in non_pk
+            )
+            return "INSERT INTO {} ({}) VALUES ({}) ON DUPLICATE KEY UPDATE {};".format(
+                qt, col_sql, val_sql, sets
+            )
+        return "INSERT IGNORE INTO {} ({}) VALUES ({});".format(qt, col_sql, val_sql)
+    pk_sql = ", ".join(_q_ident(c, preserve_case, dialect) for c in pk_cols)
     if non_pk:
         sets = ", ".join(
-            "{0} = EXCLUDED.{0}".format(_ident(c, preserve_case)) for c in non_pk
+            "{0} = EXCLUDED.{0}".format(_q_ident(c, preserve_case, dialect)) for c in non_pk
         )
         return "INSERT INTO {} ({}) VALUES ({}) ON CONFLICT ({}) DO UPDATE SET {};".format(
             qt, col_sql, val_sql, pk_sql, sets
@@ -120,19 +218,27 @@ def _render_update(
     pk_cols: Sequence[str],
     row: Sequence[object],
     preserve_case: bool,
+    dialect: str = "postgres",
 ) -> str:
-    qt = _table(table, preserve_case)
+    ctypes = _col_types(table)
+    qt = _q_table(table, preserve_case, dialect)
     pk_set = set(pk_cols)
     val_by_col = dict(zip(columns, row))
     non_pk = [c for c in columns if c not in pk_set]
     if not non_pk:
-        return _render_upsert(table, columns, pk_cols, row, preserve_case)
+        return _render_upsert(table, columns, pk_cols, row, preserve_case, dialect=dialect)
     sets = ", ".join(
-        "{} = {}".format(_ident(c, preserve_case), _sql_literal(val_by_col[c]))
+        "{} = {}".format(
+            _q_ident(c, preserve_case, dialect),
+            _sql_literal(val_by_col[c], ctypes.get(c), dialect=dialect),
+        )
         for c in non_pk
     )
     where = " AND ".join(
-        "{} = {}".format(_ident(kc, preserve_case), _sql_literal(val_by_col[kc]))
+        "{} = {}".format(
+            _q_ident(kc, preserve_case, dialect),
+            _sql_literal(val_by_col[kc], ctypes.get(kc), dialect=dialect),
+        )
         for kc in pk_cols
     )
     return "UPDATE {} SET {} WHERE {};".format(qt, sets, where)
@@ -143,10 +249,15 @@ def _render_delete(
     pk_cols: Sequence[str],
     pk_vals: Sequence[object],
     preserve_case: bool,
+    dialect: str = "postgres",
 ) -> str:
-    qt = _table(table, preserve_case)
+    ctypes = _col_types(table)
+    qt = _q_table(table, preserve_case, dialect)
     where = " AND ".join(
-        "{} = {}".format(_ident(kc, preserve_case), _sql_literal(val))
+        "{} = {}".format(
+            _q_ident(kc, preserve_case, dialect),
+            _sql_literal(val, ctypes.get(kc), dialect=dialect),
+        )
         for kc, val in zip(pk_cols, pk_vals)
     )
     return "DELETE FROM {} WHERE {};".format(qt, where)
@@ -162,10 +273,11 @@ def _diff_one_table(
     batch_size: int,
     preserve_case: bool,
     emit_repair_sql: bool,
+    target_dialect: str = "postgres",
 ) -> Tuple[TableDiff, List[str], List[str]]:
     tgt_name = table.target_name(preserve_case)
     src_cnt = int(src.exact_row_count(table))
-    qt = _quote_table(tgt_name)
+    qt = _q_table(table, preserve_case, target_dialect)
     try:
         cnt_rows = tgt.query("SELECT count(*) FROM {}".format(qt))
         tgt_cnt = int(cnt_rows[0][0]) if cnt_rows and cnt_rows[0] else 0
@@ -188,7 +300,7 @@ def _diff_one_table(
 
     if pk is None or not pk.columns:
         src_hashes = sorted(row_checksum(r) for r in src.stream_rows(table, columns))
-        tcols = ", ".join(_ident(c, preserve_case) for c in columns)
+        tcols = ", ".join(_q_ident(c, preserve_case, target_dialect) for c in columns)
         tgt_rows = tgt.query("SELECT {} FROM {}".format(tcols, qt))
         tgt_hashes = sorted(row_checksum(r) for r in tgt_rows)
         mism = abs(len(src_hashes) - len(tgt_hashes)) + sum(
@@ -205,71 +317,126 @@ def _diff_one_table(
         )
         return td, upserts_updates, deletes
 
-    limit = sample_rows if sample_rows > 0 else 1_000_000_000
+    is_sample = sample_rows > 0
+    limit = sample_rows if is_sample else 1_000_000_000
     bs = batch_size if batch_size and batch_size > 0 else 1000
     src_rows = _source_rows(src, table, columns, pk.columns, limit, bs)
-    tgt_rows = _target_rows(tgt, table, columns, pk.columns, limit, preserve_case)
     pk_idx = [columns.index(c) for c in pk.columns]
+    if is_sample:
+        sampled_keys = [tuple(r[idx] for idx in pk_idx) for r in src_rows]
+        tgt_rows = _target_rows_for_keys(
+            tgt,
+            table,
+            columns,
+            pk.columns,
+            sampled_keys,
+            preserve_case,
+            render_literal=lambda val, ctype: _sql_literal(val, ctype, dialect=target_dialect),
+            quote_ident_fn=lambda c: _q_ident(c, preserve_case, target_dialect),
+            quote_table_fn=lambda _tn: qt,
+        )
+    else:
+        tgt_rows = _target_rows(tgt, table, columns, pk.columns, limit, preserve_case)
 
     missing: List[List[Any]] = []
     extra: List[List[Any]] = []
     mismatched: List[List[Any]] = []
     total_drifts = 0
+    omitted_drifts = 0
     compared = 0
     cap = max(1, int(max_errors)) if max_errors and max_errors > 0 else 1_000_000_000
 
     i = j = 0
-    while (i < len(src_rows) or j < len(tgt_rows)) and total_drifts < cap:
+    while i < len(src_rows) or j < len(tgt_rows):
+        under_cap = total_drifts < cap
         if i < len(src_rows) and j < len(tgt_rows):
             sk = _pk_sort_key(src_rows[i], pk_idx)
             tk = _pk_sort_key(tgt_rows[j], pk_idx)
             if sk == tk:
                 if row_checksum(src_rows[i]) != row_checksum(tgt_rows[j]):
                     total_drifts += 1
-                    pk_vals = [src_rows[i][idx] for idx in pk_idx]
-                    mismatched.append([_json_safe(v) for v in pk_vals])
-                    if emit_repair_sql:
-                        upserts_updates.append(
-                            _render_update(table, columns, pk.columns, src_rows[i], preserve_case)
-                        )
+                    if under_cap:
+                        pk_vals = [src_rows[i][idx] for idx in pk_idx]
+                        mismatched.append([_json_safe(v) for v in pk_vals])
+                        if emit_repair_sql:
+                            upserts_updates.append(
+                                _render_update(
+                                    table, columns, pk.columns, src_rows[i], preserve_case, dialect=target_dialect
+                                )
+                            )
+                    else:
+                        omitted_drifts += 1
                 compared += 1
                 i += 1
                 j += 1
                 continue
             if sk < tk:
                 total_drifts += 1
+                if under_cap:
+                    pk_vals = [src_rows[i][idx] for idx in pk_idx]
+                    missing.append([_json_safe(v) for v in pk_vals])
+                    if emit_repair_sql:
+                        upserts_updates.append(
+                            _render_upsert(
+                                table, columns, pk.columns, src_rows[i], preserve_case, dialect=target_dialect
+                            )
+                        )
+                else:
+                    omitted_drifts += 1
+                i += 1
+                continue
+            # Extra target row: never record/DELETE in sample mode (only looked up sampled source keys).
+            if not is_sample:
+                total_drifts += 1
+                if under_cap:
+                    pk_vals = [tgt_rows[j][idx] for idx in pk_idx]
+                    extra.append([_json_safe(v) for v in pk_vals])
+                    if emit_repair_sql:
+                        deletes.append(
+                            _render_delete(
+                                table, pk.columns, pk_vals, preserve_case, dialect=target_dialect
+                            )
+                        )
+                else:
+                    omitted_drifts += 1
+            j += 1
+        elif i < len(src_rows):
+            total_drifts += 1
+            if under_cap:
                 pk_vals = [src_rows[i][idx] for idx in pk_idx]
                 missing.append([_json_safe(v) for v in pk_vals])
                 if emit_repair_sql:
                     upserts_updates.append(
-                        _render_upsert(table, columns, pk.columns, src_rows[i], preserve_case)
+                        _render_upsert(
+                            table, columns, pk.columns, src_rows[i], preserve_case, dialect=target_dialect
+                        )
                     )
-                i += 1
-                continue
-            total_drifts += 1
-            pk_vals = [tgt_rows[j][idx] for idx in pk_idx]
-            extra.append([_json_safe(v) for v in pk_vals])
-            if emit_repair_sql:
-                deletes.append(_render_delete(table, pk.columns, pk_vals, preserve_case))
-            j += 1
-        elif i < len(src_rows):
-            total_drifts += 1
-            pk_vals = [src_rows[i][idx] for idx in pk_idx]
-            missing.append([_json_safe(v) for v in pk_vals])
-            if emit_repair_sql:
-                upserts_updates.append(
-                    _render_upsert(table, columns, pk.columns, src_rows[i], preserve_case)
-                )
+            else:
+                omitted_drifts += 1
             i += 1
         else:
-            total_drifts += 1
-            pk_vals = [tgt_rows[j][idx] for idx in pk_idx]
-            extra.append([_json_safe(v) for v in pk_vals])
-            if emit_repair_sql:
-                deletes.append(_render_delete(table, pk.columns, pk_vals, preserve_case))
+            if not is_sample:
+                total_drifts += 1
+                if under_cap:
+                    pk_vals = [tgt_rows[j][idx] for idx in pk_idx]
+                    extra.append([_json_safe(v) for v in pk_vals])
+                    if emit_repair_sql:
+                        deletes.append(
+                            _render_delete(
+                                table, pk.columns, pk_vals, preserve_case, dialect=target_dialect
+                            )
+                        )
+                else:
+                    omitted_drifts += 1
             j += 1
 
-    count_mismatch = (sample_rows <= 0) and (src_cnt != tgt_cnt)
+    truncated = omitted_drifts > 0
+    note = ""
+    if truncated:
+        note = "truncated at max_errors={}; {} additional difference(s) omitted".format(
+            cap, omitted_drifts
+        )
+    count_mismatch = (not is_sample) and (src_cnt != tgt_cnt)
     passed = (total_drifts == 0) and (not count_mismatch)
     td = TableDiff(
         table=table.fqn,
@@ -281,7 +448,10 @@ def _diff_one_table(
         extra_pks=extra,
         mismatched_pks=mismatched,
         passed=passed,
+        note=note,
         repair_statements=len(upserts_updates) + len(deletes),
+        truncated=truncated,
+        omitted_drifts=omitted_drifts,
     )
     return td, upserts_updates, deletes
 
@@ -306,6 +476,7 @@ def run_diff(
         struct_res = run_test(schema, tgt, pc)
         struct_errs = ["{}: {}".format(e.table, e.message) for e in struct_res.errors]
 
+        target_dialect = str(getattr(tgt, "dialect", "postgres") or "postgres").lower()
         ordered = order_tables_by_fk(schema.tables)
         table_diffs: List[TableDiff] = []
         upserts_in_order: List[str] = []
@@ -321,6 +492,7 @@ def run_diff(
                 batch_size=cfg.options.batch_size,
                 preserve_case=pc,
                 emit_repair_sql=emit_repair_sql,
+                target_dialect=target_dialect,
             )
             table_diffs.append(td)
             upserts_in_order.extend(ups)
@@ -334,11 +506,25 @@ def run_diff(
 
         repair_sql = ""
         if emit_repair_sql and repair_stmts:
-            repair_sql = "\n".join(
-                ["-- Any2HeliosDB idempotent drift repair SQL", "BEGIN;"]
-                + repair_stmts
-                + ["COMMIT;", ""]
-            )
+            headers = ["-- Any2HeliosDB idempotent drift repair SQL"]
+            for td in table_diffs:
+                if td.truncated:
+                    headers.append(
+                        "-- WARNING: {} truncated ({} additional difference(s) omitted; "
+                        "re-run with higher --max-errors)".format(td.table, td.omitted_drifts)
+                    )
+            if sample_rows > 0:
+                headers.append(
+                    "-- NOTE: generated in --sample={} mode (DELETE statements suppressed).".format(
+                        sample_rows
+                    )
+                )
+            if target_dialect == "mysql":
+                headers.append("SET sql_mode = REPLACE(@@sql_mode, 'NO_BACKSLASH_ESCAPES', '');")
+                headers.append("START TRANSACTION;")
+            else:
+                headers.append("BEGIN;")
+            repair_sql = "\n".join(headers + repair_stmts + ["COMMIT;", ""])
 
         all_ok = struct_res.passed and all(td.passed for td in table_diffs)
         return DiffReport(
@@ -376,6 +562,8 @@ def render_diff_text(report: DiffReport) -> str:
         )
         if t.note:
             lines.append("      note: {}".format(t.note))
+    if any(t.truncated for t in report.tables):
+        lines.append("  [warning] one or more tables were truncated by --max-errors")
     return "\n".join(lines)
 
 
@@ -403,6 +591,12 @@ def render_diff_markdown(report: DiffReport) -> str:
                 st="OK" if t.passed else "DRIFT",
             )
         )
+    if any(t.truncated for t in report.tables):
+        lines.append("")
+        lines.append("### Truncation Warnings")
+        for t in report.tables:
+            if t.truncated:
+                lines.append("- `{}`: {}".format(t.table, t.note))
     if report.structure_errors:
         lines.append("")
         lines.append("### Structure Errors")

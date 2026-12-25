@@ -599,6 +599,10 @@ class Replicat:
         gone), so the replicat reconciles them with a key-set diff: keys on the
         target but not in the source are removed.
 
+        Keys are normalized before comparison (e.g. ``float(10.1)`` vs
+        ``Decimal('10.10')`` and tz-aware vs UTC-naive datetimes, A2H-47) so
+        driver representation differences never delete valid rows.
+
         **Bounded (tier-2).** Rather than materialize BOTH full key-sets and their
         difference, this streams the target keys and deletes surplus keys in
         batches of ``chunk_size`` (``0`` = one final batch, the pre-tier-2
@@ -610,6 +614,33 @@ class Replicat:
         O(source + target). Cost is still a full pass; incremental delete capture
         is the log-based roadmap.
         """
+        import datetime as _dt
+        from decimal import Decimal, InvalidOperation
+
+        def _norm_key_val(v: object) -> object:
+            if isinstance(v, bool) or v is None:
+                return v
+            if isinstance(v, (int, float, Decimal)):
+                try:
+                    d = Decimal(str(v))
+                    if not d.is_finite():
+                        return ("__nonfinite__", str(d))
+                    norm = d.normalize()
+                    return ("__num__", "0" if norm == 0 else format(norm, "f"))
+                except (InvalidOperation, ValueError):
+                    return v
+            if isinstance(v, _dt.datetime):
+                if v.tzinfo is not None:
+                    v = v.astimezone(_dt.timezone.utc).replace(tzinfo=None)
+                return ("__dt__", v.isoformat(sep=" "))
+            if isinstance(v, (bytes, bytearray, memoryview)):
+                raw = v.tobytes() if isinstance(v, memoryview) else bytes(v)
+                return ("__bytes__", raw)
+            return v
+
+        def _norm_key_tuple(row: Tuple[object, ...]) -> Tuple[object, ...]:
+            return tuple(_norm_key_val(x) for x in row)
+
         deleted = 0
         warnings: List[str] = []
         for t in self._by_name.values():
@@ -617,13 +648,13 @@ class Replicat:
                 continue
             pk = t.primary_key.columns
             try:
-                src_keys = {tuple(r) for r in source_adapter.stream_rows(t, pk)}
+                src_keys = {_norm_key_tuple(tuple(r)) for r in source_adapter.stream_rows(t, pk)}
                 target_table = t.target_name(self.preserve_case)
                 key_idents = [self._ident(c) for c in pk]
                 surplus: List[List[object]] = []
                 for k in self.target.select_keys(target_table, key_idents):
                     tk = tuple(k)
-                    if tk not in src_keys:
+                    if _norm_key_tuple(tk) not in src_keys:
                         surplus.append(list(tk))
                         if chunk_size and len(surplus) >= chunk_size:
                             deleted += self.target.delete_keys(target_table, key_idents, surplus)
