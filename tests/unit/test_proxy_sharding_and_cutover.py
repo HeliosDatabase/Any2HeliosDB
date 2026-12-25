@@ -251,8 +251,8 @@ def test_branch_validation_and_config_roundtrip_and_redaction(tmp_path):
     assert loaded.llm.provider == "openai"
     assert loaded.mask == {"users.email": "email"}
 
-    reg = build_catalog()
-    res = reg.call(Principal(role=Role.VIEWER, token_id="t"), "list_config", {"config": str(p)})
+    reg = build_catalog(config_dir=str(tmp_path))
+    res = reg.call(Principal(role=Role.VIEWER, token_id="t"), "list_config", {"config": p.name})
     assert "admin_token" not in res["config"].get("proxy", {})
     assert "api_key" not in res["config"].get("llm", {})
 

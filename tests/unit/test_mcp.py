@@ -97,16 +97,18 @@ def test_viewer_visible_tools_are_read_only():
     assert "migrate" not in names
     assert "extract" not in names
     assert "wizard" not in names
-    # read-only set present
-    for n in ("doctor", "smoke_test", "assess", "status", "extracts",
+    # read-only set present (smoke_test creates/drops tables so it requires operator)
+    for n in ("doctor", "assess", "status", "extracts",
               "test", "test_count", "test_data", "list_config", "validate_config"):
         assert n in names
+    assert "smoke_test" not in names
 
 
 def test_operator_can_see_migrate_but_not_extract():
     reg = build_catalog()
     names = {t.name for t in reg.visible_to(_principal(Role.OPERATOR))}
-    assert {"migrate", "load", "resume"}.issubset(names)
+    assert {"migrate", "load", "resume", "smoke_test"}.issubset(names)
+    assert reg.get("smoke_test").read_only is False
     assert "extract" not in names and "replicat" not in names and "wizard" not in names
 
 
@@ -363,7 +365,7 @@ def test_test_count_uses_effective_preserve_case_for_native_target(monkeypatch):
          "params": {"name": "test_count", "arguments": {
              "source": {"dialect": "oracle", "host": "h", "user": "u", "service_name": "S"},
              "target": {"driver": "native", "host": "t", "dbname": "db"}}}},
-        _principal(Role.VIEWER))
+        _principal(Role.ADMIN))
     # handler resolved the effective value (native -> True), matching the CLI helper
     assert captured["preserve_case"] is True
     cfg_like = type("C", (), {"options": type("O", (), {"preserve_case": False})()})()
@@ -405,7 +407,7 @@ def test_assess_includes_procedural_gaps(monkeypatch):
          "params": {"name": "assess", "arguments": {
              "source": {"dialect": "oracle", "host": "h", "user": "u", "service_name": "S"},
              "target": {"driver": "psycopg"}}}},
-        _principal(Role.VIEWER))
+        _principal(Role.ADMIN))
     payload = resp["result"]["structuredContent"]
     assert payload["ok"] is True
     gaps = payload["report"]["gaps"]
@@ -454,7 +456,7 @@ def test_test_count_dispatch_returns_validation(monkeypatch):
          "params": {"name": "test_count", "arguments": {
              "source": {"dialect": "mysql", "host": "h", "user": "u", "database": "d"},
              "target": {"driver": "psycopg"}}}},
-        _principal(Role.VIEWER))
+        _principal(Role.ADMIN))
     payload = resp["result"]["structuredContent"]
     assert payload["ok"] is False  # tracks ValidationResult.passed (has a BLOCKER)
     assert payload["result"]["validation_type"] == "TEST_COUNT"
@@ -484,7 +486,7 @@ def test_engine_failure_surfaces_as_tool_error(monkeypatch):
          "params": {"name": "test", "arguments": {
              "source": {"dialect": "oracle", "host": "h", "user": "u", "service_name": "S"},
              "target": {"driver": "psycopg"}}}},
-        _principal(Role.VIEWER))
+        _principal(Role.ADMIN))
     assert "result" in resp  # not a JSON-RPC error
     assert resp["result"]["isError"] is True
     payload = resp["result"]["structuredContent"]
@@ -585,7 +587,7 @@ def test_export_dispatch_returns_ddl_and_review(monkeypatch):
          "params": {"name": "export", "arguments": {
              "source": {"dialect": "oracle", "host": "h", "user": "u", "service_name": "S"},
              "target": {"driver": "psycopg"}}}},
-        _principal(Role.VIEWER))
+        _principal(Role.ADMIN))
     payload = resp["result"]["structuredContent"]
     assert payload["ok"] is True
     assert payload["ddl"] == "CREATE TABLE emp (...);\n"
@@ -621,7 +623,7 @@ def test_export_dispatch_review_null_when_empty(monkeypatch):
          "params": {"name": "export", "arguments": {
              "source": {"dialect": "mysql", "host": "h", "user": "u", "database": "d"},
              "target": {"driver": "psycopg"}}}},
-        _principal(Role.VIEWER))
+        _principal(Role.ADMIN))
     payload = resp["result"]["structuredContent"]
     assert payload["ok"] is True
     assert payload["review_sql"] is None
@@ -681,7 +683,7 @@ def test_test_index_dispatch_uses_effective_preserve_case_and_serializes(monkeyp
          "params": {"name": "test_index", "arguments": {
              "source": {"dialect": "oracle", "host": "h", "user": "u", "service_name": "S"},
              "target": {"driver": "native", "host": "t", "dbname": "db"}}}},
-        _principal(Role.VIEWER))
+        _principal(Role.ADMIN))
     payload = resp["result"]["structuredContent"]
     assert payload["ok"] is False  # has a BLOCKER
     assert payload["results"][0]["validation_type"] == "TEST_INDEX"
@@ -739,7 +741,7 @@ def test_test_structure_uses_effective_preserve_case_for_native_target(monkeypat
          "params": {"name": "test", "arguments": {
              "source": {"dialect": "oracle", "host": "h", "user": "u", "service_name": "S"},
              "target": {"driver": "native", "host": "t", "dbname": "db"}}}},
-        _principal(Role.VIEWER))
+        _principal(Role.ADMIN))
     assert captured["preserve_case"] is True  # native -> effective True, not raw False
 
 

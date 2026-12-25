@@ -410,7 +410,7 @@ def test_atomic_txn_rolls_back_all_on_mid_failure_then_retry_succeeds(tmp_path, 
     cursors = []
     orig = CdcRegistry.set_apply_cursor
     monkeypatch.setattr(CdcRegistry, "set_apply_cursor",
-                        lambda self, n, c: (cursors.append(c), orig(self, n, c))[1])
+                        lambda self, n, c, trail_id=None: (cursors.append(c), orig(self, n, c, trail_id=trail_id))[1])
     # Fail once when record id=3 is first applied (a transient error mid-txn).
     target = _AtomicTarget(fail_once_on=("t", (3,)))
     _wire(monkeypatch, _FakeAdapter(tables), target)

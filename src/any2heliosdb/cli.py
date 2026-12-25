@@ -894,6 +894,11 @@ def extract(name: str = typer.Argument(..., help="Extract (capture process) name
             "`a2h extract {} --refresh-tables` to snapshot + adopt it[/yellow]".format(t, name))
     for s in cast("list", r["skipped"]):
         console.print("  [yellow]skipped {} (no primary key)[/yellow]".format(s))
+    skipped_rels = cast("dict", r.get("skipped_relations") or {})
+    for rel, cnt in sorted(skipped_rels.items()):
+        console.print(
+            "  [yellow]ignored {} change(s) on out-of-scope relation {}[/yellow]".format(cnt, rel)
+        )
 
 
 @app.command()

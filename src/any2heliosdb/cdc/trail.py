@@ -43,6 +43,7 @@ import fcntl
 import json
 import os
 import re
+import secrets
 import tempfile
 from contextlib import contextmanager
 from typing import Iterator, List, Optional, Tuple
@@ -104,16 +105,46 @@ class Trail:
     def _meta_path(self) -> str:
         return os.path.join(self.dir, _META_NAME)
 
-    def _read_meta(self) -> dict:
+    def _read_meta(self, *, strict: bool = False) -> dict:
         p = self._meta_path()
         if not os.path.exists(p):
             return {}
         try:
             with open(p, encoding="utf-8") as f:
                 d = json.load(f)
-                return d if isinstance(d, dict) else {}
-        except (ValueError, OSError):
+                if not isinstance(d, dict):
+                    raise ValueError("trail.meta must be a JSON object")
+                return d
+        except (ValueError, OSError) as exc:
+            if strict:
+                raise Any2HeliosError(
+                    "CDC trail {!r}: trail.meta is corrupt or unreadable ({})".format(self.dir, exc)
+                ) from exc
             return {}
+
+    def meta_exists(self) -> bool:
+        return os.path.exists(self._meta_path())
+
+    def trail_id(self) -> Optional[str]:
+        """Return the random identity persisted in ``trail.meta``, or None if absent."""
+        if not os.path.exists(self._meta_path()):
+            return None
+        meta = self._read_meta(strict=True)
+        tid = meta.get("trail_id")
+        return str(tid) if isinstance(tid, str) and tid else None
+
+    def ensure_meta(self) -> str:
+        """Ensure ``trail.meta`` exists with a random ``trail_id`` and return it."""
+        meta = self._read_meta(strict=True) if os.path.exists(self._meta_path()) else {}
+        tid = meta.get("trail_id")
+        if isinstance(tid, str) and tid:
+            return tid
+        tid = secrets.token_hex(16)
+        meta["trail_id"] = tid
+        meta.setdefault("purged_lines", 0)
+        meta.setdefault("last_purged_segment", -1)
+        self._write_meta(meta)
+        return tid
 
     def _purged_lines(self) -> int:
         try:
@@ -131,13 +162,12 @@ class Trail:
         except (ValueError, TypeError):
             return -1
 
-    def _write_purged_meta(self, purged: int, last_segment: int) -> None:
+    def _write_meta(self, meta: dict) -> None:
         directory = self.dir
         fd, tmp = tempfile.mkstemp(dir=directory, prefix=".trail.meta.", suffix=".tmp")
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as f:
-                json.dump({"purged_lines": int(purged),
-                           "last_purged_segment": int(last_segment)}, f)
+                json.dump(meta, f)
                 f.flush()
                 os.fsync(f.fileno())
             os.replace(tmp, self._meta_path())
@@ -147,6 +177,14 @@ class Trail:
             except OSError:
                 pass
             raise
+
+    def _write_purged_meta(self, purged: int, last_segment: int) -> None:
+        meta = self._read_meta(strict=True) if os.path.exists(self._meta_path()) else {}
+        if not isinstance(meta.get("trail_id"), str) or not meta.get("trail_id"):
+            meta["trail_id"] = secrets.token_hex(16)
+        meta["purged_lines"] = int(purged)
+        meta["last_purged_segment"] = int(last_segment)
+        self._write_meta(meta)
 
     @contextmanager
     def exclusive(self, operation: str) -> Iterator[None]:
@@ -207,6 +245,7 @@ class Trail:
     def append(self, records: List[ChangeRecord]) -> int:
         if not records:
             return 0
+        self.ensure_meta()
         active = self._active_path()
         # Rotate BEFORE writing when the active segment has reached the size cap
         # (and rotation is enabled). The new records then start a fresh segment, so

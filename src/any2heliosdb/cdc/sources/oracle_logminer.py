@@ -377,13 +377,26 @@ class OracleLogMinerSource:
         return None
 
     def _verify_supplemental_logging(self) -> None:
-        rows = self._qall("SELECT supplemental_log_data_min FROM v$database")
-        flag = str(rows[0][0]).strip().upper() if rows and rows[0] and rows[0][0] is not None else "NO"
-        if flag == "NO":
+        rows = self._qall(
+            "SELECT supplemental_log_data_pk, supplemental_log_data_all FROM v$database"
+        )
+        pk_flag = (
+            str(rows[0][0]).strip().upper()
+            if rows and rows[0] and len(rows[0]) >= 1 and rows[0][0] is not None
+            else "NO"
+        )
+        all_flag = (
+            str(rows[0][1]).strip().upper()
+            if rows and rows[0] and len(rows[0]) >= 2 and rows[0][1] is not None
+            else "NO"
+        )
+        if pk_flag != "YES" and all_flag != "YES":
             raise Any2HeliosError(
-                "Oracle LogMiner CDC requires minimal supplemental logging "
-                "(V$DATABASE.SUPPLEMENTAL_LOG_DATA_MIN = 'YES' or 'IMPLICIT'). Run "
-                "`ALTER DATABASE ADD SUPPLEMENTAL LOG DATA;` on the source database."
+                "Oracle LogMiner CDC requires primary-key supplemental logging "
+                "(V$DATABASE.SUPPLEMENTAL_LOG_DATA_PK = 'YES' or SUPPLEMENTAL_LOG_DATA_ALL = 'YES'; "
+                "got PK={}, ALL={}). Run "
+                "`ALTER DATABASE ADD SUPPLEMENTAL LOG DATA (PRIMARY KEY) COLUMNS;` "
+                "on the source database.".format(pk_flag, all_flag)
             )
 
     def _logfiles_for_range(self, start_scn: int, end_scn: int) -> List[str]:
@@ -451,14 +464,16 @@ class OracleLogMinerSource:
             )
             started = True
 
+            # Do NOT add ORDER BY scn, rs_id, ssn: Oracle returns rows grouped by
+            # transaction in commit order, and re-sorting mixes transactions (A2H-82).
             rows = self._qall(
                 "SELECT scn, operation_code, table_name, sql_redo, xid, xidusn, xidslt, xidsqn "
                 "FROM v$logmnr_contents "
-                "WHERE seg_owner = :o AND operation_code IN (1, 2, 3) "
-                "ORDER BY scn, rs_id, ssn",
+                "WHERE seg_owner = :o AND operation_code IN (1, 2, 3)",
                 o=self.schema.upper(),
             )
             seq_by_scn: Dict[int, int] = {}
+            parsed_rows: List[Tuple[int, Optional[int], ChangeRecord]] = []
             for row in rows:
                 row_scn = int(row[0])
                 op_code = int(row[1])
@@ -474,29 +489,60 @@ class OracleLogMinerSource:
                     continue
                 parsed = parse_logminer_redo(sql_redo, op_code, tbl)
                 if parsed is None:
-                    continue
+                    raise Any2HeliosError(
+                        "Oracle LogMiner CDC: failed to parse SQL_REDO for {}.{} at SCN {}: {!r}".format(
+                            self.schema, tbl.name, row_scn, sql_redo[:160]
+                        )
+                    )
                 op, key, after, before_key = parsed
-                if not key:
-                    continue
-                if limit > 0 and len(records) >= limit:
-                    capped = True
-                    break
+                pk_cols = list(tbl.primary_key.columns) if tbl.primary_key else []
+                missing_pk = [pk for pk in pk_cols if pk not in key or key[pk] is None]
+                if not key or missing_pk:
+                    raise Any2HeliosError(
+                        "Oracle LogMiner CDC: change on {}.{} at SCN {} is missing primary-key "
+                        "column(s) {}. Enable primary-key supplemental logging with "
+                        "`ALTER DATABASE ADD SUPPLEMENTAL LOG DATA (PRIMARY KEY) COLUMNS;`.".format(
+                            self.schema, tbl.name, row_scn, missing_pk or pk_cols
+                        )
+                    )
                 seq = seq_by_scn.get(row_scn, 0)
                 seq_by_scn[row_scn] = seq + 1
                 tid = _xid_to_int(xid_raw, xidusn, xidslt, xidsqn)
-                records.append(
-                    ChangeRecord(
-                        op=op,
-                        schema=self.schema,
-                        table=tbl.name,
-                        key=key,
-                        after=after or {},
-                        before_key=before_key or {},
-                        scn=row_scn,
-                        source_pos=[row_scn, seq],
-                        txn_id=tid,
+                parsed_rows.append(
+                    (
+                        row_scn,
+                        tid,
+                        ChangeRecord(
+                            op=op,
+                            schema=self.schema,
+                            table=tbl.name,
+                            key=key,
+                            after=after or {},
+                            before_key=before_key or {},
+                            scn=row_scn,
+                            source_pos=[row_scn, seq],
+                            txn_id=tid,
+                        ),
                     )
                 )
+
+            # Never cut a batch mid-SCN or mid-transaction (A2H-82).
+            if limit > 0 and len(parsed_rows) > limit:
+                cut = limit
+                while cut < len(parsed_rows):
+                    prev_scn, prev_tid, _ = parsed_rows[cut - 1]
+                    cur_scn, cur_tid, _ = parsed_rows[cut]
+                    same_scn = cur_scn == prev_scn
+                    same_txn = (prev_tid is not None and cur_tid == prev_tid)
+                    if not same_scn and not same_txn:
+                        break
+                    cut += 1
+                if cut < len(parsed_rows):
+                    capped = True
+                    parsed_rows = parsed_rows[:cut]
+
+            for row_scn, _tid, rec in parsed_rows:
+                records.append(rec)
                 last_scn = row_scn
         finally:
             if started:
@@ -513,4 +559,14 @@ class OracleLogMinerSource:
                 rec.txn_end = True
 
         advance_scn = last_scn if capped else current_scn
+        # Rewind to just before the oldest open transaction so changes written
+        # before current_scn and committed later are never skipped (A2H-82).
+        try:
+            open_rows = self._qall("SELECT MIN(start_scn) FROM v$transaction")
+            if open_rows and open_rows[0] and open_rows[0][0] is not None:
+                min_open_scn = int(open_rows[0][0])
+                if min_open_scn > 0:
+                    advance_scn = min(advance_scn, max(since_scn, min_open_scn - 1))
+        except Exception:  # noqa: BLE001 - restricted role / fake without v$transaction
+            pass
         return records, advance_scn, skipped

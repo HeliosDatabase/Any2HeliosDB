@@ -342,9 +342,12 @@ if it does, the source's **coordinate space restarted** underneath the trail
 (`RESET MASTER` / `RESET BINARY LOGS`, a `log_bin` basename change, failover to
 lower-numbered binlogs; for PostgreSQL, a restore/PITR rewind). Positions from
 different epochs are not comparable, so the extract **fails closed** with
-instructions to archive the trail directory and start a fresh epoch — archiving
-is safe because apply is idempotent and the apply cursor lives in the registry,
-not the trail.
+instructions to reset cleanly via `a2h extract NAME --drop --purge-trail` (or
+archive the trail directory). Note that archiving or removing the trail
+directory also clears `binlog.pos`, `mssql_lsn.pos`, and `sqlite_state.json`,
+and generates a new random `trail_id` in `trail.meta` — on the next run the
+replicat detects the new `trail_id` and resets its apply cursor to `0` (safe
+because keyed apply is idempotent).
 
 For PostgreSQL the ordering check alone cannot catch a rewind whose new LSNs
 *straddle* the stale tail, so the extract also persists the cluster's
@@ -664,7 +667,8 @@ monotonic `[watermark, seq]` positions and per-cycle `txn_id` / `txn_end` tags.
 
 - **Oracle LogMiner (`[cdc] mode = "logminer"` or `a2h extract NAME --mode logminer`):**
   Queries committed `INSERT`/`UPDATE`/`DELETE` redo via `DBMS_LOGMNR` / `V$LOGMNR_CONTENTS`
-  over plain `oracledb` SQL (requiring `ALTER DATABASE ADD SUPPLEMENTAL LOG DATA;`).
+  over plain `oracledb` SQL (requiring `ALTER DATABASE ADD SUPPLEMENTAL LOG DATA (PRIMARY KEY) COLUMNS;`,
+  or `SUPPLEMENTAL_LOG_DATA_ALL = YES`).
   Anchors at `CURRENT_SCN` on first run, parses `SQL_REDO` (incl. `TO_DATE`, `TO_TIMESTAMP`,
   `HEXTORAW`, `EMPTY_CLOB`/`EMPTY_BLOB`, and PK-move `before_key`), tags transactions with
   `txn_id` + `txn_end`, tracks `<dbid>:<resetlogs_change#>` in `epoch.id`, and defaults

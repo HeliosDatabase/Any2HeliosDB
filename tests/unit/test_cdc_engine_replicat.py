@@ -127,9 +127,9 @@ def test_run_replicat_persists_cursor_around_keymove(tmp_path, monkeypatch):
     cursors = []
     orig = CdcRegistry.set_apply_cursor
 
-    def spy(self, ename, cursor):
+    def spy(self, ename, cursor, trail_id=None):
         cursors.append(cursor)
-        return orig(self, ename, cursor)
+        return orig(self, ename, cursor, trail_id=trail_id)
 
     monkeypatch.setattr(CdcRegistry, "set_apply_cursor", spy)
 

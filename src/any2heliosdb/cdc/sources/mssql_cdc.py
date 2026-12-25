@@ -6,7 +6,7 @@ over ``pyodbc`` — no Debezium, no JVM, no Kafka.
 """
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from ...core.catalog_model import Table
 from ...core.change_record import DELETE, INSERT, UPDATE, ChangeRecord
@@ -45,10 +45,23 @@ def _as_bytes(raw: Any) -> bytes:
 class MssqlCdcSource:
     """Log-based SQL Server CDC capture using ``sys.fn_cdc_*`` and ``cdc.change_tables``."""
 
-    def __init__(self, adapter: Any, schema: str, tables: List[Table]) -> None:
+    def __init__(
+        self,
+        adapter: Any,
+        schema: str,
+        tables: List[Table],
+        *,
+        known_instances: Optional[Set[str]] = None,
+    ) -> None:
         self.adapter = adapter
         self.schema = schema
         self.tables = tables
+        # Previously known capture instances (from prior cycles); retention gap
+        # errors fire only for already-known instances (A2H-03 Reviewer's correction).
+        self.known_instances: Optional[Set[str]] = (
+            {x.lower() for x in known_instances} if known_instances is not None else None
+        )
+        self.seen_instances: Set[str] = set()
 
     def _query_rows(self, sql: str, params: Tuple[Any, ...] = ()) -> Tuple[List[str], List[Tuple[Any, ...]]]:
         with self.adapter.conn.cursor() as cur:
@@ -74,10 +87,18 @@ class MssqlCdcSource:
             "FROM cdc.change_tables ct "
             "JOIN sys.tables t ON t.object_id = ct.source_object_id "
             "JOIN sys.schemas s ON s.schema_id = t.schema_id "
-            "WHERE s.name = ?",
+            "WHERE s.name = ? "
+            "ORDER BY ct.create_date DESC, ct.capture_instance DESC",
             (self.schema,),
         )
-        return {str(r[0]).lower(): str(r[1]) for r in rows if r and r[0] and r[1]}
+        # Rows are ordered newest-first; keep the newest capture instance per table.
+        out: Dict[str, str] = {}
+        for r in rows:
+            if r and r[0] and r[1]:
+                key = str(r[0]).lower()
+                if key not in out:
+                    out[key] = str(r[1])
+        return out
 
     def max_lsn(self) -> Optional[bytes]:
         _cols, rows = self._query_rows("SELECT sys.fn_cdc_get_max_lsn()")
@@ -139,12 +160,24 @@ class MssqlCdcSource:
 
         # Collect raw rows across tables so we can merge by (__$start_lsn, __$seqval, __$operation)
         raw_events: List[Tuple[bytes, bytes, int, Table, Dict[str, Any]]] = []
+        self.seen_instances = set(self.known_instances or set())
         for t in eligible:
             ci = instances.get(t.name.lower())
             if not ci:
-                skipped.append(t.name)
+                skipped.append("{} (no capture instance)".format(t.name))
                 continue
+            ci_low = ci.lower()
+            was_known = self.known_instances is None or ci_low in self.known_instances
+            self.seen_instances.add(ci_low)
             min_lsn = self._min_lsn(ci)
+            if was_known and min_lsn is not None and from_lsn < min_lsn:
+                raise Any2HeliosError(
+                    "SQL Server CDC retention expired for table {} (capture instance {}): "
+                    "saved LSN {} is older than sys.fn_cdc_get_min_lsn {} — changes were "
+                    "cleaned up before capture. Reload the table and re-anchor the extract.".format(
+                        t.name, ci, lsn_bytes_to_hex(since_lsn), lsn_bytes_to_hex(min_lsn)
+                    )
+                )
             eff_from = max(from_lsn, min_lsn) if min_lsn is not None else from_lsn
             if eff_from > to_lsn:
                 continue
@@ -210,19 +243,27 @@ class MssqlCdcSource:
                         key=new_key, after=payload, before_key=before_key or {}, txn_id=txn_int,
                     )))
 
-        # Apply limit (preferring a transaction boundary so atomic txns stay intact)
+        # Apply limit (never cutting mid-LSN / mid-transaction: if the first
+        # transaction exceeds limit, take it whole — A2H-03).
         capped = False
         if limit > 0 and len(emitted) > limit:
-            capped = True
             cut = limit
             if emitted[cut - 1][1].txn_id == emitted[cut][1].txn_id:
-                back = cut - 1
                 target_tid = emitted[cut][1].txn_id
+                back = cut - 1
                 while back > 0 and emitted[back - 1][1].txn_id == target_tid:
                     back -= 1
                 if back > 0:
                     cut = back
-            emitted = emitted[:cut]
+                else:
+                    # First transaction alone exceeds limit: extend to its end.
+                    fwd = cut
+                    while fwd < len(emitted) and emitted[fwd][1].txn_id == target_tid:
+                        fwd += 1
+                    cut = fwd
+            if cut < len(emitted):
+                capped = True
+                emitted = emitted[:cut]
 
         records: List[ChangeRecord] = []
         seq_by_lsn: Dict[int, int] = {}

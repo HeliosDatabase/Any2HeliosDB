@@ -23,7 +23,10 @@ def _rec(idv, pos=None):
 
 
 def _numbered(trail_dir):
-    return sorted(n for n in os.listdir(trail_dir) if n.startswith("trail.") and n != "trail.jsonl")
+    return sorted(
+        n for n in os.listdir(trail_dir)
+        if n.startswith("trail.") and n not in ("trail.jsonl", "trail.meta")
+    )
 
 
 # --- backward compat: rotation disabled -> single file ------------------------

@@ -13,6 +13,7 @@ installed and never touch a database.
 """
 from __future__ import annotations
 
+import contextvars
 import os
 import tempfile
 from dataclasses import dataclass, field
@@ -20,6 +21,24 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from ..errors import Any2HeliosError
 from .auth import ForbiddenError, Principal, Role
+
+# Per-invocation request context (set by ToolRegistry._call_direct) so handlers
+# keep their plain ``(args) -> dict`` signature while enforcing caller-role
+# restrictions on inline configs, config directories, and env var resolution (A2H-42).
+_CURRENT_PRINCIPAL: contextvars.ContextVar[Optional[Principal]] = contextvars.ContextVar(
+    "_a2h_mcp_principal", default=None
+)
+_CURRENT_CONFIG_DIR: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar(
+    "_a2h_mcp_config_dir", default=None
+)
+_CURRENT_ALLOWED_ENV: contextvars.ContextVar[Optional[frozenset[str]]] = contextvars.ContextVar(
+    "_a2h_mcp_allowed_env", default=None
+)
+_FORBIDDEN_ENV_VARS = frozenset({"A2H_MCP_TOKENS", "A2H_MCP_TOKENS_FILE"})
+_INLINE_KEYS = (
+    "source", "target", "options", "cdc", "proxy", "llm",
+    "data_type", "modify_type", "mask", "capability",
+)
 
 # A handler takes the parsed argument dict and returns a JSON-serializable result.
 Handler = Callable[[Dict[str, Any]], Dict[str, Any]]
@@ -116,19 +135,101 @@ _CONFIG_PROP: Dict[str, Dict[str, Any]] = {
 }
 
 
+def _check_cfg_env_vars(
+    cfg,
+    *,
+    is_admin: bool,
+    allowed_env: Optional[frozenset[str]],
+) -> None:
+    """Block token/secret env vars from ever being resolved through MCP configs (A2H-42)."""
+    env_refs = (
+        ("source.password_env", getattr(getattr(cfg, "source", None), "password_env", None)),
+        ("target.password_env", getattr(getattr(cfg, "target", None), "password_env", None)),
+        ("proxy.admin_token_env", getattr(getattr(cfg, "proxy", None), "admin_token_env", None)),
+        ("llm.api_key_env", getattr(getattr(cfg, "llm", None), "api_key_env", None)),
+    )
+    for label, var_name in env_refs:
+        if not var_name:
+            continue
+        cleaned = str(var_name).strip()
+        if cleaned in _FORBIDDEN_ENV_VARS:
+            raise ForbiddenError(
+                "refusing to resolve restricted token variable {!r} via {}".format(cleaned, label)
+            )
+        if not is_admin:
+            if cleaned.startswith("A2H_MCP_"):
+                raise ForbiddenError(
+                    "non-admin callers may not resolve MCP server env var {!r} via {}".format(
+                        cleaned, label
+                    )
+                )
+            if allowed_env is not None and cleaned not in allowed_env:
+                raise ForbiddenError(
+                    "env var {!r} (via {}) is not in the server allowlist".format(cleaned, label)
+                )
+
+
+def _resolve_named_config(name_raw: object, config_dir: Optional[str]) -> str:
+    """Resolve a non-admin caller's named config strictly inside *config_dir*."""
+    if not config_dir:
+        raise ForbiddenError(
+            "non-admin MCP calls require a server-configured config directory "
+            "(set A2H_MCP_CONFIG_DIR or pass config_dir)"
+        )
+    name = str(name_raw or "").strip()
+    if not name or os.path.isabs(name) or "/" in name or "\\" in name or ".." in name:
+        raise ForbiddenError(
+            "non-admin MCP calls accept only a plain named config inside the server config "
+            "directory (got {!r})".format(name_raw)
+        )
+    real_dir = os.path.realpath(config_dir)
+    candidates = [name] if name.endswith(".toml") else [name, name + ".toml"]
+    for cand in candidates:
+        full = os.path.realpath(os.path.join(real_dir, cand))
+        try:
+            if os.path.commonpath([real_dir, full]) != real_dir:
+                raise ForbiddenError("config path escapes the server config directory")
+        except ValueError as e:
+            raise ForbiddenError("config path escapes the server config directory") from e
+        if os.path.isfile(full):
+            return full
+    raise Any2HeliosError("named config {!r} not found in server config directory".format(name))
+
+
 def _load_cfg(args: Dict[str, Any]):
-    """Resolve a ProjectConfig from a ``config`` path or an inline config dict."""
+    """Resolve a ProjectConfig from a named server config (viewer/operator) or path/inline (admin)."""
     from ..config.store import load_config
 
+    principal = _CURRENT_PRINCIPAL.get()
+    is_admin = principal is None or principal.role is Role.ADMIN
+    allowed_env = _CURRENT_ALLOWED_ENV.get()
+
+    has_inline = any(isinstance(args.get(key), dict) for key in _INLINE_KEYS)
     path = args.get("config")
+
+    if not is_admin:
+        if has_inline:
+            raise ForbiddenError(
+                "inline configuration (including custom output_dir/password_env) requires "
+                "the 'admin' role; use a server-configured named config"
+            )
+        if not path:
+            raise Any2HeliosError(
+                "no config: non-admin callers must pass a named 'config' from the server config directory"
+            )
+        eff_dir = _CURRENT_CONFIG_DIR.get() or os.environ.get("A2H_MCP_CONFIG_DIR")
+        resolved = _resolve_named_config(path, eff_dir)
+        cfg = load_config(resolved)
+        _check_cfg_env_vars(cfg, is_admin=False, allowed_env=allowed_env)
+        return cfg
+
     if path:
-        return load_config(str(path))
+        cfg = load_config(str(path))
+        _check_cfg_env_vars(cfg, is_admin=True, allowed_env=allowed_env)
+        return cfg
 
     inline: Dict[str, Any] = {}
-    for key in (
-        "source", "target", "options", "cdc", "proxy", "llm",
-        "data_type", "modify_type", "mask", "capability",
-    ):
+    for key in _INLINE_KEYS:
         if isinstance(args.get(key), dict):
             inline[key] = args[key]
     if not inline:
@@ -141,7 +242,9 @@ def _load_cfg(args: Dict[str, Any]):
     try:
         with os.fdopen(fd, "wb") as f:
             tomli_w.dump(inline, f)
-        return load_config(tmp)
+        cfg = load_config(tmp)
+        _check_cfg_env_vars(cfg, is_admin=True, allowed_env=allowed_env)
+        return cfg
     finally:
         try:
             os.remove(tmp)
@@ -363,6 +466,8 @@ def _h_validate_config(args: Dict[str, Any]) -> Dict[str, Any]:
         build_target_driver(cfg)
         build_type_registry(cfg)
         assert_distinct_config_targets(cfg)
+    except ForbiddenError:
+        raise
     except Any2HeliosError as e:
         return {"ok": False, "valid": False, "error": str(e)}
     return {
@@ -849,20 +954,28 @@ def _h_wizard(args: Dict[str, Any]) -> Dict[str, Any]:
 
 
 # --- catalog -----------------------------------------------------------------
-def build_catalog(profile: str = "full") -> "ToolRegistry":
+def build_catalog(
+    profile: str = "full",
+    config_dir: Optional[str] = None,
+    allowed_env_vars: Optional[frozenset[str]] = None,
+) -> "ToolRegistry":
     """Construct the tool registry (``profile='full'|'compact'``) with per-tool RBAC gates."""
     cfg_props = dict(_CONFIG_PROP)
-    reg = ToolRegistry(profile=profile)
+    reg = ToolRegistry(
+        profile=profile,
+        config_dir=config_dir,
+        allowed_env_vars=allowed_env_vars,
+    )
 
     # viewer (read-only)
     reg.add(Tool("doctor", Role.VIEWER,
                  "Report local environment: core deps + available source-DB drivers.",
                  _h_doctor, properties={},
                  title="Environment doctor", read_only=True, destructive=False, idempotent=True))
-    reg.add(Tool("smoke_test", Role.VIEWER,
-                 "Connect both ends, detect edition/capabilities, round-trip a tiny COPY.",
+    reg.add(Tool("smoke_test", Role.OPERATOR,
+                 "Connect both ends, detect edition/capabilities, round-trip a tiny COPY (creates/drops _a2h_smoke).",
                  _h_smoke_test, properties=dict(cfg_props),
-                 title="Connection smoke test", read_only=True, destructive=False, idempotent=True))
+                 title="Connection smoke test", read_only=False, destructive=False, idempotent=True))
     assess_props = dict(cfg_props)
     assess_props["sharding"] = {"type": "boolean", "description": "Include HeliosProxy sharding plan."}
     assess_props["shards"] = {"type": "integer", "description": "Shard count when sharding=true.", "default": 2}
@@ -1050,11 +1163,18 @@ def build_catalog(profile: str = "full") -> "ToolRegistry":
 class ToolRegistry:
     """Holds the tools and enforces RBAC on dispatch."""
 
-    def __init__(self, profile: str = "full") -> None:
+    def __init__(
+        self,
+        profile: str = "full",
+        config_dir: Optional[str] = None,
+        allowed_env_vars: Optional[frozenset[str]] = None,
+    ) -> None:
         prof = (profile or "full").strip().lower()
         if prof not in ("full", "compact"):
             raise ValueError("unknown MCP tool profile {!r} (expected 'full' or 'compact')".format(profile))
         self.profile = prof
+        self.config_dir = config_dir
+        self.allowed_env_vars = allowed_env_vars
         self._tools: "Dict[str, Tool]" = {}
 
     def add(self, tool: Tool) -> None:
@@ -1207,4 +1327,12 @@ class ToolRegistry:
                 "role '{}' may not call '{}' (requires '{}')".format(
                     principal.role.value, name, tool.role.value)
             )
-        return tool.handler(args or {})
+        tok_p = _CURRENT_PRINCIPAL.set(principal)
+        tok_d = _CURRENT_CONFIG_DIR.set(self.config_dir)
+        tok_e = _CURRENT_ALLOWED_ENV.set(self.allowed_env_vars)
+        try:
+            return tool.handler(args or {})
+        finally:
+            _CURRENT_ALLOWED_ENV.reset(tok_e)
+            _CURRENT_CONFIG_DIR.reset(tok_d)
+            _CURRENT_PRINCIPAL.reset(tok_p)

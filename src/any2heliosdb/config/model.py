@@ -12,12 +12,21 @@ from dataclasses import dataclass, field
 from typing import Dict, Optional
 
 from ..constants import SourceDialect, TargetDriverKind
+from ..errors import ConfigError
 from ..sources.base import SourceDsn
 from ..target.base import TargetDsn
+
+_FORBIDDEN_SECRET_ENV_VARS = frozenset({"A2H_MCP_TOKENS", "A2H_MCP_TOKENS_FILE"})
 
 
 def _resolve_password(password_env: Optional[str], password: Optional[str]) -> Optional[str]:
     if password_env:
+        if password_env.strip() in _FORBIDDEN_SECRET_ENV_VARS:
+            raise ConfigError(
+                "refusing to resolve restricted environment variable {!r} as a database/API credential".format(
+                    password_env
+                )
+            )
         return os.environ.get(password_env)
     return password or None
 

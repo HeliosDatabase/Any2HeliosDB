@@ -104,7 +104,11 @@ a2h resume -c config.toml
 ### Change data capture (v1)
 
 ```bash
-a2h extract  cdc1 -c config.toml   # capture source changes into a durable trail
+# For PostgreSQL / MySQL, start extract BEFORE migrate so the logical slot /
+# binlog anchor exists before the initial load (writes during load are kept).
+a2h extract  cdc1 -c config.toml   # anchor slot/binlog, then capture into a durable trail
+a2h migrate       -c config.toml   # initial schema + data load
+a2h extract  cdc1 -c config.toml   # capture changes made during/after load
 a2h replicat cdc1 -c config.toml   # apply the trail to the target (idempotent)
 a2h extracts      -c config.toml   # list extracts + capture/apply positions
 ```

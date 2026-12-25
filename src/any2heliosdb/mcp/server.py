@@ -248,6 +248,8 @@ def serve(
     registry: Optional[ToolRegistry] = None,
     tool_profile: str = "full",
     allow_non_loopback: bool = False,
+    config_dir: Optional[str] = None,
+    allowed_env_vars: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Start the MCP server on the chosen transport. Blocks until interrupted.
 
@@ -260,8 +262,26 @@ def serve(
     if prof not in ("full", "compact"):
         raise ConfigError("unknown tool profile '{}' (full|compact)".format(tool_profile))
 
-    registry = registry or build_catalog(profile=prof)
+    eff_config_dir = config_dir if config_dir is not None else os.environ.get("A2H_MCP_CONFIG_DIR")
+    raw_allowed = (
+        allowed_env_vars
+        if allowed_env_vars is not None
+        else os.environ.get("A2H_MCP_ALLOWED_ENV_VARS")
+    )
+    eff_allowed = (
+        frozenset(x.strip() for x in raw_allowed.split(",") if x.strip())
+        if raw_allowed is not None
+        else None
+    )
+    registry = registry or build_catalog(
+        profile=prof,
+        config_dir=eff_config_dir,
+        allowed_env_vars=eff_allowed,
+    )
     auth = TokenAuthenticator.from_env(tokens, tokens_file)
+    # Remove token list from process environment immediately after loading so
+    # downstream lookups can never exfiltrate it (A2H-42).
+    os.environ.pop("A2H_MCP_TOKENS", None)
     info: Dict[str, Any] = {
         "transport": transport,
         "sdk_path": "fastmcp" if sdk_available() else "builtin-jsonrpc",

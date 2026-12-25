@@ -24,6 +24,7 @@ default ``REPLICA IDENTITY`` so UPDATE/DELETE carry the key). Create the slot
 """
 from __future__ import annotations
 
+import hashlib
 import re
 from decimal import Decimal, InvalidOperation
 from typing import Dict, List, Optional, Tuple
@@ -32,8 +33,6 @@ from ...core.change_record import DELETE, INSERT, UPDATE, ChangeRecord
 from ...errors import Any2HeliosError
 
 _SLOT_SANITIZE = re.compile(r"[^a-z0-9_]")
-# "table <schema>.<rel>: <OP>: <fields>"
-_LINE_RE = re.compile(r"^table\s+(.+?):\s+(INSERT|UPDATE|DELETE):\s*(.*)$")
 # test_decoding's sentinel for a TOASTed column NOT modified by the UPDATE: it
 # emits the bare token below (never quoted) instead of the value, because the
 # out-of-line datum was not rewritten. Storing it as the column value would
@@ -46,9 +45,19 @@ _UNCHANGED_TOAST = "unchanged-toast-datum"
 _TZ_SUFFIX = re.compile(r"(?:[+-]\d{2}(?::?\d{2})?|Z)$")
 
 
-def slot_name(extract_name: str) -> str:
-    """A valid PG slot name (<=63 chars, ``[a-z0-9_]``) derived from the extract."""
-    return ("a2h_" + _SLOT_SANITIZE.sub("_", extract_name.lower()))[:63]
+def slot_name(extract_name: str, project_id: Optional[str] = None) -> str:
+    """A valid PG slot name (<=63 chars, ``[a-z0-9_]``) derived from the extract.
+
+    When *project_id* is given (new extracts registered by the engine), appends
+    an 8-hex-char SHA-256 hash of ``project_id + extract_name`` so two projects
+    or differently punctuated names (``orders-eu`` vs ``orders.eu``) never share
+    one slot (A2H-X06).
+    """
+    clean = _SLOT_SANITIZE.sub("_", extract_name.lower())
+    if project_id is None:
+        return ("a2h_" + clean)[:63]
+    digest = hashlib.sha256("{}\0{}".format(project_id, extract_name).encode("utf-8")).hexdigest()[:8]
+    return "a2h_{}_{}".format(clean[:50], digest)[:63]
 
 
 def lsn_to_int(lsn: str) -> Optional[int]:
@@ -108,71 +117,157 @@ def _coerce(text: str, quoted: bool, typ: str = "") -> object:
         return text
 
 
+def _read_ident_token(s: str, i: int, stop_chars: str) -> Tuple[str, int]:
+    """Read one possibly double-quoted SQL identifier starting at ``s[i]``."""
+    n = len(s)
+    if i >= n:
+        raise Any2HeliosError("PostgreSQL CDC: unexpected end of identifier in {!r}".format(s[:120]))
+    if s[i] == '"':
+        j = i + 1
+        while j < n:
+            if s[j] == '"':
+                if j + 1 < n and s[j + 1] == '"':
+                    j += 2
+                    continue
+                return s[i + 1:j].replace('""', '"'), j + 1
+            j += 1
+        raise Any2HeliosError("PostgreSQL CDC: unterminated quoted identifier in {!r}".format(s[:120]))
+    j = i
+    while j < n and s[j] not in stop_chars:
+        j += 1
+    if j == i:
+        raise Any2HeliosError("PostgreSQL CDC: empty identifier in {!r}".format(s[:120]))
+    return s[i:j], j
+
+
+def _parse_change_header(data: str) -> Optional[Tuple[str, str, str, str]]:
+    """Quote-aware parser for ``table <schema>.<table>: <OP>: <rest>`` (multiline-safe).
+
+    Returns ``None`` only for non-table lines (e.g. BEGIN/COMMIT). Raises
+    :class:`Any2HeliosError` for any line starting with ``table `` that cannot be
+    parsed cleanly, so the caller never advances the slot past an unparseable
+    change (A2H-41, A2H-02).
+    """
+    if not data:
+        return None
+    if not data.startswith("table "):
+        return None
+    i = len("table ")
+    n = len(data)
+    while i < n and data[i].isspace():
+        i += 1
+    first, i = _read_ident_token(data, i, ".: \t\r\n")
+    if i < n and data[i] == ".":
+        rel_schema = first
+        rel_table, i = _read_ident_token(data, i + 1, ": \t\r\n")
+    else:
+        rel_schema = ""
+        rel_table = first
+    while i < n and data[i] in " \t":
+        i += 1
+    if i >= n or data[i] != ":":
+        raise Any2HeliosError(
+            "PostgreSQL CDC: malformed change line (missing ':' after relation): {!r}".format(data[:160])
+        )
+    i += 1
+    while i < n and data[i] in " \t":
+        i += 1
+    op_start = i
+    while i < n and data[i].isalpha():
+        i += 1
+    op = data[op_start:i].upper()
+    if op not in ("INSERT", "UPDATE", "DELETE", "TRUNCATE"):
+        raise Any2HeliosError(
+            "PostgreSQL CDC: unsupported or unparseable change operation {!r} in {!r}".format(op, data[:160])
+        )
+    if i >= n or data[i] != ":":
+        if op == "TRUNCATE":
+            return rel_schema, rel_table, op, data[i:]
+        raise Any2HeliosError(
+            "PostgreSQL CDC: malformed change line (missing ':' after op {}): {!r}".format(op, data[:160])
+        )
+    i += 1
+    if i < n and data[i] == " ":
+        i += 1
+    return rel_schema, rel_table, op, data[i:]
+
+
 def parse_fields(s: str) -> Dict[str, object]:
     """Parse a test_decoding field list ``name[type]:value name2[type2]:value2``
     into ``{column: value}``. Handles double-quoted identifiers, bracketed type
-    names that contain spaces (``character varying``), single-quoted string
-    values with ``''`` escapes, and bare tokens."""
+    names that contain spaces (``character varying``), single-quoted multiline
+    string values with ``''`` escapes, and bare tokens.
+
+    Raises :class:`Any2HeliosError` on any malformed token or unterminated quote
+    so a change is never silently truncated or dropped (A2H-41).
+    """
     out: Dict[str, object] = {}
     i, n = 0, len(s)
     while i < n:
-        while i < n and s[i] == " ":
+        while i < n and s[i] in " \t\r\n":
             i += 1
         if i >= n:
             break
         # column name (optionally double-quoted)
-        if s[i] == '"':
-            j = i + 1
-            while j < n:
-                if s[j] == '"':
-                    if j + 1 < n and s[j + 1] == '"':
-                        j += 2
-                        continue
-                    break
-                j += 1
-            name = s[i + 1:j].replace('""', '"')
-            i = j + 1
-        else:
-            j = i
-            while j < n and s[j] != "[":
-                j += 1
-            name = s[i:j]
-            i = j
+        name, i = _read_ident_token(s, i, "[")
         if i >= n or s[i] != "[":
-            break
+            raise Any2HeliosError(
+                "PostgreSQL CDC: malformed field {!r} (expected '[' after column {!r})".format(
+                    s[max(0, i - 20):i + 40], name
+                )
+            )
         # bracketed type (captured; brackets may nest for array types)
         tstart = i + 1
         depth = 0
+        closed = False
         while i < n:
             if s[i] == "[":
                 depth += 1
             elif s[i] == "]":
                 depth -= 1
                 if depth == 0:
+                    closed = True
                     break
             i += 1
+        if not closed:
+            raise Any2HeliosError(
+                "PostgreSQL CDC: unterminated type bracket for column {!r}".format(name)
+            )
         typ = s[tstart:i]
         i += 1  # past the closing ']'
-        if i < n and s[i] == ":":
-            i += 1
-        # value: single-quoted string or bare token
-        if i < n and s[i] == "'":
+        if i >= n or s[i] != ":":
+            raise Any2HeliosError(
+                "PostgreSQL CDC: missing ':' after type for column {!r}".format(name)
+            )
+        i += 1
+        if i >= n:
+            raise Any2HeliosError(
+                "PostgreSQL CDC: missing value for column {!r}".format(name)
+            )
+        # value: single-quoted string (multiline-safe) or bare token
+        if s[i] == "'":
             j = i + 1
             buf: List[str] = []
+            sq_closed = False
             while j < n:
                 if s[j] == "'":
                     if j + 1 < n and s[j + 1] == "'":
                         buf.append("'")
                         j += 2
                         continue
+                    sq_closed = True
                     break
                 buf.append(s[j])
                 j += 1
+            if not sq_closed:
+                raise Any2HeliosError(
+                    "PostgreSQL CDC: unterminated quoted value for column {!r}".format(name)
+                )
             out[name] = _coerce("".join(buf), quoted=True, typ=typ)
             i = j + 1
         else:
             j = i
-            while j < n and s[j] != " ":
+            while j < n and s[j] not in " \t\r\n":
                 j += 1
             tok = s[i:j]
             i = j
@@ -278,19 +373,54 @@ def _split_update_sections(rest: str) -> Tuple[Optional[str], str]:
     return old_part, new_part
 
 
-def parse_change(data: str, schema: str, pk_by_table: Dict[str, List[str]],
-                 known_tables) -> "ChangeRecord | None":
+def parse_change(
+    data: str,
+    schema: str,
+    pk_by_table: Dict[str, List[str]],
+    known_tables,
+    partition_map: Optional[Dict[str, str]] = None,
+    skipped_relations: Optional[Dict[str, int]] = None,
+) -> "ChangeRecord | None":
     """Parse one ``test_decoding`` output line into a ChangeRecord, or None for a
-    BEGIN/COMMIT/unknown-table line. ``known_tables`` is a set of UPPER names to
-    keep; ``pk_by_table`` maps UPPER table name -> primary-key column list."""
-    m = _LINE_RE.match(data or "")
-    if not m:
+    BEGIN/COMMIT/other-schema/unknown-table line.
+
+    * Enforces exact schema match (case-insensitive) so changes to same-named
+      tables in other schemas never overwrite migrated tables (A2H-02, A2H-41).
+    * Maps leaf partition names to their root partitioned table via
+      *partition_map* (UPPER leaf -> root table name).
+    * Accepts multiline text values and raises :class:`Any2HeliosError` on any
+      unparseable ``table ...`` change line or ``TRUNCATE`` in the captured
+      schema (never silently drops changes).
+    """
+    hdr = _parse_change_header(data or "")
+    if hdr is None:
         return None
-    rel, op, rest = m.group(1), m.group(2), m.group(3)
-    tbl = _strip_ident(rel.rsplit(".", 1)[-1])
+    rel_schema, rel_table, op, rest = hdr
+    eff_schema = rel_schema or schema
+    if eff_schema.lower() != (schema or "").lower():
+        if skipped_relations is not None:
+            rk = "{}.{}".format(eff_schema, rel_table)
+            skipped_relations[rk] = skipped_relations.get(rk, 0) + 1
+        return None
+    tbl = rel_table
     up = tbl.upper()
+    if up not in known_tables and partition_map:
+        mapped_root = partition_map.get(up)
+        if mapped_root and mapped_root.upper() in known_tables:
+            tbl = mapped_root
+            up = tbl.upper()
     if up not in known_tables:
+        if skipped_relations is not None:
+            rk = "{}.{}".format(eff_schema, rel_table)
+            skipped_relations[rk] = skipped_relations.get(rk, 0) + 1
         return None
+    if op == "TRUNCATE":
+        raise Any2HeliosError(
+            "PostgreSQL CDC: TRUNCATE on {}.{} is not supported by test_decoding capture; "
+            "refusing to advance the slot past it. Re-migrate or apply the TRUNCATE explicitly.".format(
+                eff_schema, tbl
+            )
+        )
     pk = pk_by_table.get(up)
     if not pk:
         return None
@@ -382,23 +512,84 @@ def _require_full_pk(after: Dict[str, object], pk: List[str],
 
 
 class PostgresLogicalSource:
-    def __init__(self, adapter, schema, tables, extract_name) -> None:
+    def __init__(
+        self,
+        adapter,
+        schema,
+        tables,
+        extract_name,
+        *,
+        slot: Optional[str] = None,
+        allow_existing: bool = True,
+        partition_map: Optional[Dict[str, str]] = None,
+    ) -> None:
         self.adapter = adapter
         self.schema = schema
         self.tables = tables
-        self.slot = slot_name(extract_name)
+        self.slot = slot or slot_name(extract_name)
+        self.allow_existing = bool(allow_existing)
         self._pk = {t.name.upper(): list(t.primary_key.columns)
                     for t in tables if t.primary_key and t.primary_key.columns}
         self._known = {t.name.upper() for t in tables}
+        # Persisted across cycles so detached leaf partitions still resolve to
+        # their root table (A2H-02 Reviewer's correction).
+        self.partition_map: Dict[str, str] = {
+            k.upper(): v for k, v in (partition_map or {}).items()
+        }
+        self.last_skipped_relations: Dict[str, int] = {}
+
+    def set_runtime_state(
+        self,
+        *,
+        slot: Optional[str] = None,
+        allow_existing: Optional[bool] = None,
+        partition_map: Optional[Dict[str, str]] = None,
+    ) -> None:
+        """Configure registry-owned slot state and persisted partition map from the engine."""
+        if slot:
+            self.slot = slot
+        if allow_existing is not None:
+            self.allow_existing = bool(allow_existing)
+        if partition_map:
+            for k, v in partition_map.items():
+                self.partition_map[k.upper()] = v
+
+    def _refresh_partition_map(self) -> None:
+        """Merge current leaf->root partition mappings without forgetting detached leaves."""
+        try:
+            rows = self.adapter._qall(
+                "SELECT c.relname, r.relname "
+                "FROM pg_catalog.pg_class c "
+                "JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
+                "JOIN pg_catalog.pg_class r ON r.oid = pg_catalog.pg_partition_root(c.oid) "
+                "WHERE n.nspname = %s AND c.relispartition = true AND r.oid <> c.oid",
+                self.schema,
+            )
+        except Exception:  # noqa: BLE001 - PG < 12 / fake adapter without pg_partition_root
+            return
+        for row in rows or ():
+            if row and len(row) >= 2 and row[0] and row[1]:
+                self.partition_map[str(row[0]).upper()] = str(row[1])
 
     def ensure_slot(self) -> bool:
-        """Create the logical slot if absent. Returns True if newly created. Must
-        run before the initial load so the snapshot window's changes are kept."""
+        """Create the logical slot if absent. Returns True if newly created.
+
+        Refuses to adopt a pre-existing foreign slot when ``allow_existing`` is
+        False (A2H-X06). Must run before the initial load so the snapshot window's
+        changes are kept.
+        """
         if self.adapter._q1("SELECT 1 FROM pg_replication_slots WHERE slot_name = %s",
                             self.slot):
+            if not self.allow_existing:
+                raise Any2HeliosError(
+                    "PostgreSQL CDC: replication slot {!r} already exists on the source "
+                    "and was not created by this project's registry; refusing to adopt it "
+                    "(two projects reading one slot steal each other's changes).".format(self.slot)
+                )
             return False
         self.adapter._q1("SELECT pg_create_logical_replication_slot(%s, 'test_decoding')",
                          self.slot)
+        self.allow_existing = True
         return True
 
     def capture(self, limit: int = 0) -> Tuple[List[ChangeRecord], str, List[str]]:
@@ -418,6 +609,16 @@ class PostgresLogicalSource:
         cursor semantics are unchanged.
         """
         self.ensure_slot()
+        # Normalize session TimeZone to UTC so timestamptz values decode in UTC
+        # before the offset is stripped for HeliosDB TIMESTAMP columns (A2H-41).
+        try:
+            self.adapter._q1("SET TimeZone = 'UTC'")
+        except Exception as tz_exc:  # noqa: BLE001
+            msg = str(tz_exc).lower()
+            if "not supported" not in msg and "unrecognized" not in msg:
+                raise
+        self._refresh_partition_map()
+        self.last_skipped_relations = {}
         skipped = sorted(t.name for t in self.tables
                          if not (t.primary_key and t.primary_key.columns))
         records: List[ChangeRecord] = []
@@ -467,7 +668,14 @@ class PostgresLogicalSource:
                     cur_txn = txn[1]
                     last_of_txn = None
                 continue
-            rec = parse_change(data, self.schema, self._pk, self._known)
+            rec = parse_change(
+                data,
+                self.schema,
+                self._pk,
+                self._known,
+                partition_map=self.partition_map,
+                skipped_relations=self.last_skipped_relations,
+            )
             if rec is not None:
                 rec.txn_id = cur_txn
                 # Tag the record with its LSN so the engine can drop it on a

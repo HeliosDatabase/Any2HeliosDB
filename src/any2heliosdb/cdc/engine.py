@@ -6,8 +6,9 @@ source-agnostic, so log-based sources (v2) and HeliosDB-as-source drop in here.
 """
 from __future__ import annotations
 
+import json
 import os
-from typing import Any, Dict, Iterator, List, Optional, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Set, Tuple
 
 from ..core.change_record import INSERT, ChangeRecord, source_pos_key
 from ..errors import Any2HeliosError
@@ -56,6 +57,40 @@ def _mssql_lsn_pos_file(cfg, name: str) -> str:
 
 def _oracle_logminer_epoch_file(cfg, name: str) -> str:
     return os.path.join(_trail_dir(cfg, name), "epoch.id")
+
+
+def _pg_partition_map_file(cfg, name: str) -> str:
+    return os.path.join(_trail_dir(cfg, name), "partition_map.json")
+
+
+def _mssql_instances_file(cfg, name: str) -> str:
+    return os.path.join(_trail_dir(cfg, name), "mssql_instances.json")
+
+
+def _load_json_file(path: str) -> Optional[object]:
+    if not os.path.exists(path):
+        return None
+    with open(path, "r", encoding="utf-8") as f:
+        return json.load(f)
+
+
+def _write_json_atomic(path: str, payload: object) -> None:
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    write_pos_atomic(path, json.dumps(payload, sort_keys=True))
+
+
+def _sqlite_trail_tail_base(trail: Trail) -> int:
+    pos = trail.last_source_pos()
+    if isinstance(pos, int) and not isinstance(pos, bool):
+        return pos
+    if (
+        isinstance(pos, (list, tuple))
+        and pos
+        and isinstance(pos[0], int)
+        and not isinstance(pos[0], bool)
+    ):
+        return pos[0]
+    return 0
 
 
 def _mssql_coord_key(lsn_hex: str) -> Optional[Tuple[int, int]]:
@@ -119,13 +154,15 @@ def _require_matching_epoch_identity(path: str, identity: Optional[str],
         return
     if prev != identity:
         raise Any2HeliosError(
-            "CDC extract {!r}: the trail was written against PostgreSQL coordinate "
-            "epoch {} but the source now reports {} — the cluster was restored "
+            "CDC extract {0!r}: the trail was written against PostgreSQL coordinate "
+            "epoch {1} but the source now reports {2} — the cluster was restored "
             "(PITR/timeline change) or the extract points at a different cluster. "
             "LSN positions across epochs are not comparable, so refusing to "
-            "dedup/append. Archive or remove the trail directory (already-applied "
-            "records are safe: apply is idempotent and the apply cursor lives in "
-            "the registry), then re-run the extract.".format(name, prev, identity))
+            "dedup/append. Archive the trail directory or run `a2h extract {0} "
+            "--drop --purge-trail` (archiving also resets binlog.pos/mssql_lsn.pos/"
+            "sqlite_state.json and triggers a new trail_id resetting the apply "
+            "cursor to 0 — safe because keyed apply is idempotent), then re-run "
+            "the extract.".format(name, prev, identity))
 
 
 def _drop_already_trailed(trail: Trail, records: List[ChangeRecord],
@@ -197,13 +234,14 @@ def _require_same_epoch(trail: Trail, end_key: Optional[Tuple[int, int]],
     # within one epoch.
     if tail_key is not None and tail_key[0] > end_key[0]:
         raise Any2HeliosError(
-            "CDC extract {!r}: the trail's last position {} orders AHEAD of the "
-            "source's current stream end {} — the source's coordinate space has "
-            "restarted (e.g. {}). Refusing to dedup/append across coordinate "
-            "epochs. Archive or remove the trail directory to start a fresh epoch "
-            "(already-applied records are safe to archive: apply is idempotent and "
-            "the apply cursor lives in the registry), then re-run the "
-            "extract.".format(name, tail_key, end_key, hint))
+            "CDC extract {0!r}: the trail's last position {1} orders AHEAD of the "
+            "source's current stream end {2} — the source's coordinate space has "
+            "restarted (e.g. {3}). Refusing to dedup/append across coordinate "
+            "epochs. Archive the trail directory or run `a2h extract {0} "
+            "--drop --purge-trail` to start a fresh epoch (archiving also resets "
+            "binlog.pos/mssql_lsn.pos/sqlite_state.json and assigns a new trail_id "
+            "so the replicat resets its apply cursor to 0 — safe because keyed "
+            "apply is idempotent), then re-run the extract.".format(name, tail_key, end_key, hint))
 
 
 def _capture_set(schema_ir, prev: Optional[Extract]):
@@ -420,9 +458,42 @@ def run_extract(
             # slot, so a crash re-reads rather than loses changes. The slot is the
             # durable server-side cursor; we mirror its LSN into the pos file for
             # display + `a2h status`.
-            from .sources.postgres_logical import PostgresLogicalSource
+            from .sources.postgres_logical import PostgresLogicalSource, slot_name
 
             pg_source = PostgresLogicalSource(adapter, schema_name, capture_tables, name)
+            has_legacy_state = prev is not None and (
+                prev.watermark > 0
+                or prev.apply_cursor > 0
+                or os.path.exists(_binlog_pos_file(cfg, name))
+                or os.path.exists(_pg_epoch_file(cfg, name))
+                or bool(trail.segment_paths())
+            )
+            if ext.slot_name:
+                sname = ext.slot_name
+                slot_owned = True
+            elif has_legacy_state:
+                # Pre-1.7.1 extract: keep legacy slot name and persist ownership.
+                sname = slot_name(name)
+                slot_owned = True
+                reg.set_slot_name(name, sname)
+            else:
+                # Brand-new extract: hash project identity into the slot name and
+                # refuse adopting a pre-existing foreign slot (A2H-X06).
+                proj_id = os.path.realpath(cfg.options.output_dir)
+                sname = slot_name(name, project_id=proj_id)
+                slot_owned = False
+            pmap_path = _pg_partition_map_file(cfg, name)
+            raw_pmap = _load_json_file(pmap_path)
+            pmap = (
+                {str(k): str(v) for k, v in raw_pmap.items()}
+                if isinstance(raw_pmap, dict)
+                else {}
+            )
+            has_rt_state = hasattr(pg_source, "set_runtime_state")
+            if has_rt_state:
+                pg_source.set_runtime_state(
+                    slot=sname, allow_existing=slot_owned, partition_map=pmap
+                )
             # LSNs are only comparable within one cluster lifetime + timeline.
             # Check the coordinate-space identity BEFORE peeking: a PITR restore
             # or a different cluster can emit new LSNs that straddle the stale
@@ -431,7 +502,18 @@ def run_extract(
             # genuinely new changes).
             _require_matching_epoch_identity(
                 _pg_epoch_file(cfg, name), pg_source.epoch_identity(), name)
+            if has_rt_state and not slot_owned:
+                # Create our owned slot before peeking and persist its name right
+                # away so a failure in peek does not orphan it on retry.
+                pg_source.ensure_slot()
+                reg.set_slot_name(name, pg_source.slot)
             records, new_lsn, skipped = pg_source.capture(limit=cap_batch)
+            if has_rt_state and not ext.slot_name:
+                reg.set_slot_name(name, pg_source.slot)
+            cur_pmap = getattr(pg_source, "partition_map", None)
+            if isinstance(cur_pmap, dict) and cur_pmap:
+                _write_json_atomic(pmap_path, cur_pmap)
+            skipped_rels = dict(getattr(pg_source, "last_skipped_relations", None) or {})
             # Self-heal a torn tail before dedup (see the MySQL branch): a crashed
             # prior append leaves an unterminated fragment whose LSN was never
             # slot-advanced, so truncating it and re-peeking restores it once.
@@ -467,7 +549,8 @@ def run_extract(
                 write_pos_atomic(posf, new_lsn)
             return {"captured": captured, "watermark": new_lsn or "(slot)",
                     "since": "(slot)", "skipped": skipped + snap_skipped, "mode": "logical",
-                    "new_tables": new_tables, "snapshotted": snap_rows}
+                    "new_tables": new_tables, "snapshotted": snap_rows,
+                    "skipped_relations": skipped_rels}
 
         if cfg.source.dialect is SourceDialect.SQLITE:
             from .sources.sqlite_snapshot import SqliteSnapshotSource
@@ -475,8 +558,9 @@ def run_extract(
             sqlite_source = SqliteSnapshotSource(
                 adapter, schema_name, capture_tables, _sqlite_state_file(cfg, name)
             )
-            records, new_watermark, skipped = sqlite_source.capture(ext.watermark)
             trail.heal_torn_tail()
+            eff_since = max(int(ext.watermark), _sqlite_trail_tail_base(trail))
+            records, new_watermark, skipped = sqlite_source.capture(eff_since)
             records = _drop_already_trailed(trail, records)
             captured = trail.append(records)
             snap_rows, snap_skipped = _snapshot_and_adopt(
@@ -494,7 +578,7 @@ def run_extract(
             return {
                 "captured": captured,
                 "watermark": new_watermark,
-                "since": ext.watermark,
+                "since": eff_since,
                 "skipped": skipped + snap_skipped,
                 "mode": "sqlite_diff",
                 "new_tables": new_tables,
@@ -506,7 +590,18 @@ def run_extract(
 
             posf = _mssql_lsn_pos_file(cfg, name)
             since = read_pos(posf)
-            mssql_source = MssqlCdcSource(adapter, schema_name, capture_tables)
+            inst_path = _mssql_instances_file(cfg, name)
+            raw_inst = _load_json_file(inst_path)
+            known_inst: Optional[Set[str]]
+            if isinstance(raw_inst, list):
+                known_inst = {str(x).lower() for x in raw_inst}
+            elif since:
+                known_inst = None
+            else:
+                known_inst = set()
+            mssql_source = MssqlCdcSource(
+                adapter, schema_name, capture_tables, known_instances=known_inst
+            )
             records, new_lsn, skipped = mssql_source.capture(since or "", limit=cap_batch)
             trail.heal_torn_tail()
             if since:
@@ -528,6 +623,9 @@ def run_extract(
             captured += snap_rows
             if new_lsn:
                 write_pos_atomic(posf, new_lsn)
+                merged_inst = set(known_inst or set()) | set(mssql_source.seen_instances)
+                if merged_inst:
+                    _write_json_atomic(inst_path, sorted(merged_inst))
             return {
                 "captured": captured,
                 "watermark": new_lsn or "(cdc)",
@@ -948,12 +1046,12 @@ def run_replicat(
             read_total = 0
             warnings: List[str] = []
 
-            def _flush_from(base_cursor: int):
+            def _flush_from(base_cursor: int, trail_id_val: Optional[str]):
                 # Persist the per-keymove barrier cursor relative to this chunk's
                 # start line (``base + consumed``). A factory so each chunk binds
                 # its own start without a shared-closure loop-variable hazard.
                 def _cb(consumed: int) -> None:
-                    reg.set_apply_cursor(name, base_cursor + consumed)
+                    reg.set_apply_cursor(name, base_cursor + consumed, trail_id=trail_id_val)
                 return _cb
 
             # Per-source-transaction atomic apply (P2 slice 3): when the target
@@ -971,14 +1069,55 @@ def run_replicat(
             # double-counted indices (that deflation-skip was the B1 residual).
             with trail.exclusive("this replicat run"):
                 trail.reconcile_purged()
-                start = ext.apply_cursor
+                segs_exist = bool(trail.segment_paths())
+                meta_exists = trail.meta_exists()
+                cur_tid = trail.trail_id()
+                if (
+                    (ext.apply_cursor > 0 or ext.apply_trail_id is not None)
+                    and segs_exist
+                    and not meta_exists
+                ):
+                    raise Any2HeliosError(
+                        "CDC trail {!r}: trail.meta is missing while apply cursor is {} — "
+                        "cannot verify trail identity. Restore trail.meta from backup, or run "
+                        "`a2h extract {} --drop --purge-trail` to reset cleanly.".format(
+                            trail.dir, ext.apply_cursor, name
+                        )
+                    )
+                if (
+                    ext.apply_trail_id is not None
+                    and cur_tid is not None
+                    and ext.apply_trail_id != cur_tid
+                ):
+                    start = 0
+                    reg.set_apply_cursor(name, 0, trail_id=cur_tid)
+                    warnings.append(
+                        "CDC trail {!r} identity changed ({} -> {}); reset apply cursor to 0 "
+                        "(safe because keyed apply is idempotent).".format(
+                            trail.dir, ext.apply_trail_id, cur_tid
+                        )
+                    )
+                else:
+                    start = ext.apply_cursor
+                    if start > 0:
+                        total_lines = trail.line_count()
+                        if start > total_lines:
+                            raise Any2HeliosError(
+                                "CDC extract {!r}: apply cursor {} is past end of trail "
+                                "({} line(s) in {!r}). Restore the missing trail segments, "
+                                "or run `a2h extract {} --drop --purge-trail` to reset cleanly.".format(
+                                    name, start, total_lines, trail.dir, name
+                                )
+                            )
+                        if cur_tid is not None and ext.apply_trail_id is None:
+                            reg.set_apply_cursor(name, start, trail_id=cur_tid)
                 while True:
                     records, next_cursor = _read_txn_aligned(trail, start, limit, txn_enabled)
                     if not records:
                         if next_cursor != start:
                             # Only trailing blanks / an excluded torn tail remained —
                             # advance the cursor past them so we do not re-scan forever.
-                            reg.set_apply_cursor(name, next_cursor)
+                            reg.set_apply_cursor(name, next_cursor, trail_id=cur_tid)
                         break
                     # Apply the chunk's segments in trail order. ``consumed`` is the
                     # chunk-relative record offset; the absolute line cursor is
@@ -995,7 +1134,7 @@ def run_replicat(
                                 seg, poison_retries=poison_retries,
                                 on_poison=_poison_cb(start), base_consumed=consumed)
                             consumed += len(seg)
-                            reg.set_apply_cursor(name, start + consumed)
+                            reg.set_apply_cursor(name, start + consumed, trail_id=cur_tid)
                         else:
                             # The barrier persists the cursor itself via on_flush
                             # (isolating each keymove), so no extra set here — a
@@ -1003,7 +1142,7 @@ def run_replicat(
                             # byte-identical to the pre-slice-3 single-segment path.
                             a, w = rep.apply_barriered(
                                 seg,
-                                on_flush=_flush_from(base),
+                                on_flush=_flush_from(base, cur_tid),
                                 poison_retries=poison_retries,
                                 on_poison=_poison_cb(base))
                             consumed += len(seg)
@@ -1012,7 +1151,7 @@ def run_replicat(
                     read_total += len(records)
                     # Make the per-chunk cursor exact (covers any blank line that
                     # would make the record count trail the line count).
-                    reg.set_apply_cursor(name, next_cursor)
+                    reg.set_apply_cursor(name, next_cursor, trail_id=cur_tid)
                     start = next_cursor
             deleted = 0
             if reconcile_deletes:
@@ -1033,7 +1172,10 @@ def run_replicat(
 
 
 def list_extracts(cfg) -> List[Extract]:
-    reg = CdcRegistry(_registry_path(cfg))
+    path = _registry_path(cfg)
+    if not os.path.exists(path):
+        return []
+    reg = CdcRegistry(path)
     try:
         return reg.list()
     finally:
@@ -1067,13 +1209,17 @@ def drop_extract(cfg, name: str, purge_trail: bool = False) -> Dict[str, object]
             from .sources.postgres_logical import PostgresLogicalSource, slot_name
 
             adapter = build_source_adapter(cfg)
+            sname = ext.slot_name or slot_name(name)
             try:
                 adapter.connect()
                 # drop_slot returns True (dropped) / False (already absent) and
                 # RAISES on a real failure — we must NOT swallow it, or a slot that
                 # is still pinning WAL would vanish from `a2h extracts` while we
                 # report success and remove the registry entry.
-                dropped_slot = PostgresLogicalSource(adapter, ext.schema, [], name).drop_slot()
+                pg_src = PostgresLogicalSource(adapter, ext.schema, [], name)
+                if hasattr(pg_src, "set_runtime_state"):
+                    pg_src.set_runtime_state(slot=sname)
+                dropped_slot = pg_src.drop_slot()
             except Any2HeliosError:
                 raise
             except Exception as e:  # noqa: BLE001
@@ -1082,7 +1228,7 @@ def drop_extract(cfg, name: str, purge_trail: bool = False) -> Dict[str, object]
                     "{!r}: {}. The slot may still be pinning WAL, so the registry entry "
                     "was NOT removed (it stays visible in `a2h extracts` / --lag). "
                     "Resolve the slot — it may still be active on another connection — "
-                    "then retry --drop.".format(name, slot_name(name), e)) from e
+                    "then retry --drop.".format(name, sname, e)) from e
             finally:
                 try:
                     adapter.close()
@@ -1149,7 +1295,10 @@ def extract_lag(cfg, ext: Extract) -> Optional[Dict[str, object]]:
             try:
                 from .sources.postgres_logical import PostgresLogicalSource
 
-                lag = PostgresLogicalSource(adapter, ext.schema, [], ext.name).lag()
+                pg_src = PostgresLogicalSource(adapter, ext.schema, [], ext.name)
+                if ext.slot_name and hasattr(pg_src, "set_runtime_state"):
+                    pg_src.set_runtime_state(slot=ext.slot_name)
+                lag = pg_src.lag()
                 if lag is not None:
                     lag["mode"] = "logical"
                 return lag

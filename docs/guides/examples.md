@@ -451,12 +451,16 @@ server-side), plus a user with `REPLICATION SLAVE` / `REPLICATION CLIENT`. Use
 the Scenario 2 MySQL `config.toml` against HeliosDB-Nano `v5.0.1` or Stock PostgreSQL.
 
 ```
-# 1. Baseline load, then anchor the binlog position (captures nothing yet).
+# 1. Anchor the binlog position FIRST, then run the baseline load so writes
+#    that occur during the initial load are captured rather than lost.
+$ a2h extract b1 -c config.toml
+extract b1: captured 0 change(s) (binlog since (current)); watermark=mysql-bin.000003:1421
+
 $ a2h migrate -c config.toml
 migrated 2 tables, 8 rows (load_mode=copy)
 
-$ a2h extract b1 -c config.toml
-extract b1: captured 0 change(s) (binlog since (current)); watermark=mysql-bin.000003:1421
+# Running `a2h migrate` before `a2h extract` loses any writes committed while
+# the initial load is running.
 
 # ... in MySQL: INSERT emp 6, UPDATE emp 1 salary, DELETE emp 5 ...
 

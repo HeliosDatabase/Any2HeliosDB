@@ -187,8 +187,8 @@ class _FakeOracleAdapter:
         low = sql.lower()
         if "dbid" in low:
             return [(self._epoch,)]
-        if "supplemental_log_data_min" in low:
-            return [(self._supp_flag,)]
+        if "supplemental_log_data_pk" in low:
+            return [(self._supp_flag, "NO")]
         if "v$archived_log" in low:
             return [("/arch/arc_1.dbf",)]
         if "v$logfile" in low:
