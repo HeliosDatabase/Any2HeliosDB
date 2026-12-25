@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Set, Tupl
 
 from .constants import Edition
 from .core.catalog_model import DataTypeKind, Schema, order_tables_by_fk
-from .core.orchestrator import MigrateStats
+from .core.orchestrator import MigrateStats, assert_distinct_source_and_target
 from .errors import ConfigError
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
@@ -134,6 +134,7 @@ def run_clone(
     tgt = build_target_driver(cfg)
     connect_both(src, tgt)
     try:
+        assert_distinct_source_and_target(src, tgt, source_schema=cfg.source.schema)
         schema: Schema = src.introspect_schema(cfg.source.schema)
         if tgt.capabilities.edition == Edition.UNKNOWN:
             tgt.probe_capabilities()

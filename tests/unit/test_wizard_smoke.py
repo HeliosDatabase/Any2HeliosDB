@@ -182,6 +182,7 @@ def test_run_wizard_prompts_and_persists_output_dir(tmp_path, monkeypatch):
     ports = iter([5432, 5432])
     monkeypatch.setattr(wizard.Prompt, "ask", lambda *a, **k: next(answers))
     monkeypatch.setattr(wizard.IntPrompt, "ask", lambda *a, **k: next(ports))
+    monkeypatch.setattr(wizard.Confirm, "ask", lambda *a, **k: True)
     monkeypatch.setattr(
         wizard,
         "smoke_test",

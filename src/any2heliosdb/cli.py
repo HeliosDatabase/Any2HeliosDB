@@ -278,17 +278,29 @@ def export(
 
 
 # --- migrate (schema + data) -------------------------------------------------
-@app.command()
-def migrate(
-    config: str = CONFIG_OPT,
-    sandbox_branch: Optional[str] = typer.Option(None, "--sandbox-branch", help="Rehearse migration inside an isolated HeliosDB CoW branch."),
-    branch_ttl: str = typer.Option("1h", "--branch-ttl", help="Expiring branch lifetime (e.g. '30m', '1h') for --sandbox-branch."),
-    drop_branch: bool = typer.Option(False, "--drop-branch/--keep-branch", help="Drop --sandbox-branch automatically when complete (default: keep until TTL)."),
-    auto_drop: bool = typer.Option(False, "--auto-drop", hidden=True, help="Alias for --drop-branch."),
-    ai_rewrite: bool = typer.Option(False, "--ai-rewrite", help="Translate & sandbox-verify deferred stored routines/triggers via [llm]."),
-    verify_functional: bool = typer.Option(False, "--verify-functional", help="Run CoW ephemeral-branch functional equivalence checks after migration."),
+def _print_drop_plan(host: str, dbname: str, counts: list) -> None:
+    console.print(
+        "[yellow]drop_existing=true[/yellow] target host={} db={} tables={}".format(
+            host, dbname, len(counts)
+        )
+    )
+    for tn, cnt in counts:
+        console.print(
+            "  will drop {} ({} rows)".format(tn, "unknown" if cnt is None else cnt)
+        )
+
+
+def _run_migrate(
+    config: str,
+    *,
+    sandbox_branch: Optional[str] = None,
+    branch_ttl: str = "1h",
+    drop_branch: bool = False,
+    auto_drop: bool = False,
+    ai_rewrite: bool = False,
+    verify_functional: bool = False,
 ) -> None:
-    """Run a full schema+data migration end to end (the primary command)."""
+    """Shared implementation for `a2h migrate` and `a2h load` (no Typer OptionInfo defaults)."""
     from dataclasses import replace
 
     from .config.store import (build_source_adapter, build_target_driver,
@@ -324,11 +336,19 @@ def migrate(
                     cfg=run_cfg, manifest_path=manifest_path, run_id=run_id,
                     parallelism=run_cfg.options.parallelism,
                     chunks_per_worker=run_cfg.options.chunks_per_worker,
+                    on_before_drop=_print_drop_plan,
                 )
             except ResumeDriftError as e:
                 _fail(str(e))
-            console.print("[green]migrated[/green] {} tables, {} rows (load_mode={})".format(
-                stats.tables, stats.total_rows, stats.load_mode))
+            if stats.total_rows_skipped:
+                console.print(
+                    "[green]migrated[/green] {} tables, {} rows loaded ({} skipped, load_mode={})".format(
+                        stats.tables, stats.total_rows_loaded, stats.total_rows_skipped, stats.load_mode
+                    )
+                )
+            else:
+                console.print("[green]migrated[/green] {} tables, {} rows (load_mode={})".format(
+                    stats.tables, stats.total_rows_loaded if stats.rows_loaded_this_run else stats.total_rows, stats.load_mode))
             if (
                 stats.extensions or stats.types or stats.mviews
                 or stats.routines_applied or stats.routines_deferred
@@ -350,7 +370,12 @@ def migrate(
                 console.print("  [cyan]sandbox_branch[/cyan]: {} (mode={}, expires_in={})".format(
                     branch_info.branch, branch_info.mode, branch_info.expires_in))
             for tbl, n in stats.rows.items():
-                console.print("  {} -> {}".format(tbl, n))
+                skipped_n = stats.rows_skipped.get(tbl, 0)
+                if skipped_n:
+                    loaded_n = stats.rows_loaded_this_run.get(tbl, 0)
+                    console.print("  {} -> {} (loaded={}, skipped={})".format(tbl, n, loaded_n, skipped_n))
+                else:
+                    console.print("  {} -> {}".format(tbl, n))
             for w in stats.warnings:
                 console.print("  [yellow]warn:[/yellow] {}".format(w))
             if stats.failed_chunks:
@@ -418,9 +443,31 @@ def migrate(
 
 
 @app.command()
+def migrate(
+    config: str = CONFIG_OPT,
+    sandbox_branch: Optional[str] = typer.Option(None, "--sandbox-branch", help="Rehearse migration inside an isolated HeliosDB CoW branch."),
+    branch_ttl: str = typer.Option("1h", "--branch-ttl", help="Expiring branch lifetime (e.g. '30m', '1h') for --sandbox-branch."),
+    drop_branch: bool = typer.Option(False, "--drop-branch/--keep-branch", help="Drop --sandbox-branch automatically when complete (default: keep until TTL)."),
+    auto_drop: bool = typer.Option(False, "--auto-drop", hidden=True, help="Alias for --drop-branch."),
+    ai_rewrite: bool = typer.Option(False, "--ai-rewrite", help="Translate & sandbox-verify deferred stored routines/triggers via [llm]."),
+    verify_functional: bool = typer.Option(False, "--verify-functional", help="Run CoW ephemeral-branch functional equivalence checks after migration."),
+) -> None:
+    """Run a full schema+data migration end to end (the primary command)."""
+    _run_migrate(
+        config,
+        sandbox_branch=sandbox_branch,
+        branch_ttl=branch_ttl,
+        drop_branch=drop_branch,
+        auto_drop=auto_drop,
+        ai_rewrite=ai_rewrite,
+        verify_functional=verify_functional,
+    )
+
+
+@app.command()
 def load(config: str = CONFIG_OPT) -> None:
     """Load data (currently runs the full migrate; data-only resume lands with the data engine)."""
-    migrate(config)
+    _run_migrate(config)
 
 
 # --- validation --------------------------------------------------------------
@@ -1008,8 +1055,15 @@ def resume(config: str = CONFIG_OPT) -> None:
             # Fail closed with the clear message (not a traceback): the recorded
             # plan can't be replayed safely (e.g. a table vanished from the source).
             _fail(str(e))
-        console.print("[green]resumed[/green]: {} rows across {} tables".format(
-            stats.total_rows, stats.tables))
+        if stats.total_rows_skipped:
+            console.print(
+                "[green]resumed[/green]: {} rows loaded, {} skipped across {} tables".format(
+                    stats.total_rows_loaded, stats.total_rows_skipped, stats.tables
+                )
+            )
+        else:
+            console.print("[green]resumed[/green]: {} rows across {} tables".format(
+                stats.total_rows, stats.tables))
         for w in stats.warnings:
             console.print("  [yellow]warn:[/yellow] {}".format(w))
         # Like `migrate`: a resume that still has failed chunks must exit nonzero,

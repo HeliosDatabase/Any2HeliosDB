@@ -13,6 +13,7 @@ mutably across threads.
 """
 from __future__ import annotations
 
+import threading
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -45,6 +46,8 @@ def _single_pk_col(table: Table) -> Optional[str]:
 @dataclass
 class LoadStats:
     rows: Dict[str, int] = field(default_factory=dict)
+    rows_loaded_this_run: Dict[str, int] = field(default_factory=dict)
+    rows_skipped: Dict[str, int] = field(default_factory=dict)
     chunks_total: int = 0
     chunks_loaded: int = 0
     warnings: List[str] = field(default_factory=list)
@@ -52,6 +55,14 @@ class LoadStats:
     @property
     def total_rows(self) -> int:
         return sum(self.rows.values())
+
+    @property
+    def total_rows_loaded(self) -> int:
+        return sum(self.rows_loaded_this_run.values())
+
+    @property
+    def total_rows_skipped(self) -> int:
+        return sum(self.rows_skipped.values())
 
 
 class ResumableLoader:
@@ -89,11 +100,13 @@ class ResumableLoader:
         # Probed capability matrix carried from orchestrator so per-chunk targets
         # know whether binary COPY, bulk_load_mode, and batch_upsert apply.
         self.capabilities = capabilities
-        # fresh=True (a drop_existing migrate) clears prior chunk state so the
-        # recreated tables are reloaded instead of skipped as already-LOADED.
+        # fresh=True (every migrate with do_schema=True) clears prior chunk state
+        # so the recreated tables are reloaded instead of skipped as already-LOADED.
         self.fresh = fresh
         self._chunks: Dict[str, Chunk] = {}
         self._table_by_fqn: Dict[str, Table] = {}
+        self._loaded_this_run: Dict[str, int] = {}
+        self._loaded_lock = threading.Lock()
 
     # --- planning (deterministic; safe to call again on resume) ----------
     def plan(self) -> None:
@@ -316,11 +329,73 @@ class ResumableLoader:
         return hashlib.sha1(key.encode("utf-8")).hexdigest()
 
     # --- execution -------------------------------------------------------
+    def _verify_prior_loaded_tables(self, man: Manifest, prior_rows: Dict[str, int]) -> None:
+        """Before skipping previously LOADED chunks on resume, verify each target
+        table with prior rows > 0 is actually non-empty; reset any empty table's
+        chunks so it is reloaded rather than silently skipped (A2H-X02)."""
+        to_check = [fqn for fqn, n in prior_rows.items() if n > 0 and fqn in self._table_by_fqn]
+        if not to_check:
+            return
+        from ..config.store import build_target_driver
+        from ..target.mysql_driver import mysql_ident
+        from ..target.psycopg_driver import quote_table
+        from ..emit import oracle_ddl
+
+        tgt = build_target_driver(self.cfg)
+        if not hasattr(tgt, "query"):
+            return
+        tgt.connect()
+        try:
+            dialect = getattr(tgt, "dialect", "postgres")
+            for fqn in to_check:
+                table = self._table_by_fqn[fqn]
+                tname = table.target_name(self.preserve_case)
+                if dialect == "oracle":
+                    qt = ".".join(oracle_ddl.oracle_ident(p) for p in tname.split("."))
+                    sql = "SELECT 1 FROM {} WHERE ROWNUM <= 1".format(qt)
+                elif dialect == "mysql":
+                    qt = ".".join(mysql_ident(p) for p in tname.split("."))
+                    sql = "SELECT 1 FROM {} LIMIT 1".format(qt)
+                else:
+                    qt = quote_table(tname)
+                    sql = "SELECT 1 FROM {} LIMIT 1".format(qt)
+                try:
+                    found = tgt.query(sql)
+                except Exception as exc:  # noqa: BLE001
+                    self._notes.append(
+                        "table {}: could not verify target is non-empty ({}); reloading".format(
+                            table.name, str(exc)[:160]
+                        )
+                    )
+                    man.reset_table_chunks(self.run_id, fqn)
+                    prior_rows[fqn] = 0
+                    continue
+                if not found:
+                    self._notes.append(
+                        "table {}: target table is empty despite {} previously LOADED row(s); "
+                        "reloading chunks".format(table.name, prior_rows[fqn])
+                    )
+                    man.reset_table_chunks(self.run_id, fqn)
+                    prior_rows[fqn] = 0
+        finally:
+            tgt.close()
+
     def run(self) -> LoadStats:
         if not self._chunks:
             self.plan()
         self._errors: Dict[str, str] = {}
         self._notes: List[str] = []
+        self._loaded_this_run = {}
+
+        # Snapshot previously LOADED rows BEFORE loading so we can verify
+        # non-empty targets on resume and report loaded-this-run vs skipped.
+        man_pre = Manifest(self.manifest_path, backend=self.manifest_backend)
+        try:
+            prior_rows = man_pre.rows_by_table(self.run_id)
+            if not self.fresh:
+                self._verify_prior_loaded_tables(man_pre, prior_rows)
+        finally:
+            man_pre.close()
 
         # Targets that don't service concurrent write transactions (Nano/Lite, the
         # Apache editions) *block* on a second concurrent writer instead of erroring,
@@ -339,6 +414,8 @@ class ResumableLoader:
 
         stats = LoadStats()
         stats.warnings = list(self._notes)
+        stats.rows_loaded_this_run = dict(self._loaded_this_run)
+        stats.rows_skipped = {fqn: n for fqn, n in prior_rows.items() if n > 0}
         man = Manifest(self.manifest_path, backend=self.manifest_backend)
         try:
             stats.rows = man.rows_by_table(self.run_id)
@@ -409,6 +486,8 @@ class ResumableLoader:
             # connection desync and the binary-param encoding issues of INSERT.
             n = tgt.load_range(tname, tcols, rows, where=tw, use_copy=self.use_copy)
             man.set_chunk_state(self.run_id, table_fqn, chunk.chunk_id, M.LOADED, rows_loaded=n)
+            with self._loaded_lock:
+                self._loaded_this_run[table_fqn] = self._loaded_this_run.get(table_fqn, 0) + int(n)
         except Exception as e:  # noqa: BLE001
             man.set_chunk_state(self.run_id, table_fqn, chunk.chunk_id, M.FAILED, error=str(e)[:300])
             raise

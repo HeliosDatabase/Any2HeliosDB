@@ -179,11 +179,17 @@ def _validation_to_dict(res) -> Dict[str, Any]:
 
 def _stats_to_dict(stats) -> Dict[str, Any]:
     failed = int(stats.failed_chunks)
+    rows_loaded_run = dict(getattr(stats, "rows_loaded_this_run", None) or {})
+    rows_skipped = dict(getattr(stats, "rows_skipped", None) or {})
     return {
         "ok": failed == 0,
         "tables": stats.tables,
         "total_rows": stats.total_rows,
+        "total_rows_loaded": sum(rows_loaded_run.values()) if rows_loaded_run else stats.total_rows,
+        "total_rows_skipped": sum(rows_skipped.values()),
         "rows": dict(stats.rows),
+        "rows_loaded_this_run": rows_loaded_run,
+        "rows_skipped": rows_skipped,
         "load_mode": stats.load_mode,
         "failed_chunks": failed,
         "warnings": list(stats.warnings),
@@ -349,12 +355,14 @@ def _h_validate_config(args: Dict[str, Any]) -> Dict[str, Any]:
     """Validate that a config loads and its runtime objects can be built (no I/O)."""
     from ..config.store import (build_source_adapter, build_target_driver,
                                 build_type_registry)
+    from ..core.orchestrator import assert_distinct_config_targets
 
     try:
         cfg = _load_cfg(args)
         build_source_adapter(cfg)
         build_target_driver(cfg)
         build_type_registry(cfg)
+        assert_distinct_config_targets(cfg)
     except Any2HeliosError as e:
         return {"ok": False, "valid": False, "error": str(e)}
     return {
@@ -602,7 +610,15 @@ def _h_migrate(args: Dict[str, Any]) -> Dict[str, Any]:
     if "batch_size" in args:
         cfg.options.batch_size = int(args["batch_size"])
     if "drop_existing" in args:
-        cfg.options.drop_existing = bool(args["drop_existing"])
+        if not isinstance(args["drop_existing"], bool):
+            from ..errors import ConfigError
+
+            raise ConfigError(
+                "drop_existing must be a boolean (got {!r} ({}))".format(
+                    args["drop_existing"], type(args["drop_existing"]).__name__
+                )
+            )
+        cfg.options.drop_existing = args["drop_existing"]
 
     sb = args.get("sandbox_branch")
     ctx = (

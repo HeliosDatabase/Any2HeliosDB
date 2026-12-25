@@ -8,13 +8,16 @@ and is what the smoke/integration tests exercise.
 """
 from __future__ import annotations
 
+import logging
 import os
 import re
+import secrets
 from dataclasses import dataclass, field, replace
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Callable, Dict, List, Optional, Set, Tuple
 
 from ..constants import Edition
 from ..core.catalog_model import DataTypeKind, Routine, Trigger
+from ..errors import Any2HeliosError, ConfigError
 from ..emit import mysql_ddl, oracle_ddl
 from ..emit.ddl import (
     render_create_table,
@@ -45,6 +48,538 @@ from ..target.base import TargetDriver
 from ..target.mysql_driver import mysql_ident
 from ..target.psycopg_driver import quote_table
 from ..typemap.registry import TypeRegistry
+
+_LOG = logging.getLogger("any2heliosdb.orchestrator")
+
+
+def _canon_host(host: Optional[str]) -> str:
+    h = (host or "").strip().lower().strip("[]")
+    if h in ("localhost", "127.0.0.1", "::1", ""):
+        return "localhost"
+    return h
+
+
+def _split_db_branch(dbname: Optional[str], branch: Optional[str]) -> Tuple[str, str]:
+    db = (dbname or "").strip()
+    br = (branch or "").strip()
+    if not br and "@" in db:
+        db, br = db.split("@", 1)
+    return db, br
+
+
+def _dialect_str(obj: object, default: str = "") -> str:
+    raw = getattr(obj, "dialect", None)
+    if raw is None:
+        return default
+    return str(getattr(raw, "value", raw)).strip().lower()
+
+
+def _query_one_optional(target: object, sql: str) -> Optional[Tuple]:
+    if not hasattr(target, "query"):
+        return None
+    rows = target.query(sql)
+    if rows:
+        return tuple(rows[0])
+    return None
+
+
+def _is_local_target_dsn(tgt_dsn: object) -> bool:
+    if tgt_dsn is None:
+        return False
+    host = str(getattr(tgt_dsn, "host", "") or "").strip().lower()
+    driver = str(getattr(getattr(tgt_dsn, "driver", None), "value", getattr(tgt_dsn, "driver", "")) or "").lower()
+    return host == "local" or driver == "nano_embedded"
+
+
+def assert_distinct_config_targets(cfg) -> None:
+    """Pure-config check catching obvious same-database source/target configs without I/O."""
+    src = getattr(cfg, "source", None)
+    tgt = getattr(cfg, "target", None)
+    if src is None or tgt is None:
+        return
+    src_d = _dialect_str(src)
+    tgt_drv = str(getattr(getattr(tgt, "driver", None), "value", getattr(tgt, "driver", "")) or "").lower()
+    if src_d == "sqlite" or tgt_drv == "nano_embedded":
+        src_path = getattr(src, "database", None) or getattr(src, "service_name", None)
+        tgt_path = getattr(tgt, "dbname", None)
+        if src_path and tgt_path and src_path != ":memory:" and tgt_path != ":memory:":
+            if (
+                (src_d == "sqlite" and tgt_drv == "nano_embedded")
+                or (src_d == "sqlite" and str(getattr(tgt, "host", "") or "").lower() == "local")
+            ):
+                if os.path.realpath(str(src_path)) == os.path.realpath(str(tgt_path)):
+                    raise ConfigError(
+                        "refusing to migrate: source and target point to the same local path ({})".format(
+                            os.path.realpath(str(src_path))
+                        )
+                    )
+    if src_d == "postgresql" and tgt_drv == "psycopg":
+        src_db, src_br = _split_db_branch(
+            getattr(src, "database", None) or getattr(src, "service_name", None) or "postgres",
+            None,
+        )
+        tgt_db, tgt_br = _split_db_branch(getattr(tgt, "dbname", None) or "postgres", getattr(tgt, "branch", None))
+        src_schema = (getattr(src, "schema", None) or "public").strip().lower()
+        tgt_schema = "public"
+        if (
+            _canon_host(getattr(src, "host", None)) == _canon_host(getattr(tgt, "host", None))
+            and int(getattr(src, "port", 0) or 0) == int(getattr(tgt, "port", 0) or 0)
+            and src_db == tgt_db
+            and src_br == tgt_br
+            and src_schema == tgt_schema
+        ):
+            raise ConfigError(
+                "refusing to migrate: source and target point to the same PostgreSQL database "
+                "'{}' and schema '{}' ({}:{})".format(
+                    tgt_db, tgt_schema, getattr(tgt, "host", ""), getattr(tgt, "port", "")
+                )
+            )
+    if src_d == "mysql" and tgt_drv == "mysql":
+        src_db = (getattr(src, "schema", None) or getattr(src, "database", None) or "").strip()
+        tgt_db = (getattr(tgt, "dbname", None) or "").strip()
+        if (
+            src_db
+            and tgt_db
+            and _canon_host(getattr(src, "host", None)) == _canon_host(getattr(tgt, "host", None))
+            and int(getattr(src, "port", 0) or 0) == int(getattr(tgt, "port", 0) or 0)
+            and src_db.lower() == tgt_db.lower()
+        ):
+            raise ConfigError(
+                "refusing to migrate: source and target point to the same MySQL database '{}' ({}:{})".format(
+                    tgt_db, getattr(tgt, "host", ""), getattr(tgt, "port", "")
+                )
+            )
+
+
+def assert_distinct_source_and_target(
+    source: object,
+    target: object,
+    *,
+    source_schema: Optional[str] = None,
+    target_schema: Optional[str] = None,
+) -> None:
+    """Prove *source* and *target* do not write into the same database and schema (A2H-X01).
+
+    PostgreSQL-wire / HeliosDB-Nano: acquires a random advisory lock on target and
+    attempts the same lock on source; refused only when both hit the same DB and
+    same target schema (copying between two schemas of the same DB remains allowed).
+    MySQL: acquires a random ``GET_LOCK`` on target, checks ``IS_USED_LOCK`` on
+    source, and compares database names.
+    SQLite / embedded ``.nano``: compares ``os.path.realpath``.
+    """
+    src_d = _dialect_str(source)
+    tgt_d = _dialect_str(target, default="postgres")
+    src_dsn = getattr(source, "dsn", None)
+    tgt_dsn = getattr(target, "dsn", None)
+
+    # 1. Local file / embedded DB path check (SQLite / .nano)
+    if src_d == "sqlite" or tgt_d == "sqlite" or _is_local_target_dsn(tgt_dsn):
+        src_path = getattr(src_dsn, "database", None) or getattr(src_dsn, "service_name", None)
+        tgt_path = getattr(tgt_dsn, "dbname", None)
+        if src_path and tgt_path and src_path != ":memory:" and tgt_path != ":memory:":
+            both_local = (
+                src_d == "sqlite"
+                or tgt_d == "sqlite"
+                or _is_local_target_dsn(tgt_dsn)
+            )
+            if both_local and os.path.realpath(str(src_path)) == os.path.realpath(str(tgt_path)):
+                raise ConfigError(
+                    "refusing to run: source and target resolve to the same database file/path ({})".format(
+                        os.path.realpath(str(src_path))
+                    )
+                )
+
+    # 2. PostgreSQL-wire / HeliosDB-Nano check
+    if src_d == "postgresql" and tgt_d == "postgres" and not _is_local_target_dsn(tgt_dsn):
+        src_db, src_br = _split_db_branch(
+            getattr(src_dsn, "database", None) or getattr(src_dsn, "service_name", None), None
+        )
+        tgt_db, tgt_br = _split_db_branch(
+            getattr(tgt_dsn, "dbname", None), getattr(tgt_dsn, "branch", None)
+        )
+        if tgt_br and tgt_br != src_br:
+            return  # isolated CoW rehearsal branch
+
+        def _resolve_pg_schemas() -> Tuple[str, str]:
+            ss = source_schema or getattr(src_dsn, "schema", None)
+            if not ss and hasattr(source, "_q1"):
+                try:
+                    row = source._q1("SELECT current_schema()")
+                    if row and row[0]:
+                        ss = str(row[0])
+                except Exception:  # noqa: BLE001
+                    pass
+            ts = target_schema
+            if not ts and hasattr(target, "query"):
+                try:
+                    row = _query_one_optional(target, "SELECT current_schema()")
+                    if row and row[0]:
+                        ts = str(row[0])
+                except Exception:  # noqa: BLE001
+                    pass
+            return (ss or "public").strip(), (ts or "public").strip()
+
+        lock_proven_distinct = False
+        lock_probe_attempted = False
+        if hasattr(target, "query") and hasattr(source, "_q1"):
+            lock_probe_attempted = True
+            lock_key = secrets.randbelow((1 << 62) - 1) + 1
+            tgt_locked = False
+            src_locked = False
+            try:
+                trow = _query_one_optional(
+                    target, "SELECT pg_try_advisory_lock({})".format(lock_key)
+                )
+                if trow and bool(trow[0]):
+                    tgt_locked = True
+                    srow = source._q1("SELECT pg_try_advisory_lock({})".format(lock_key))
+                    if srow and srow[0] is not None:
+                        if bool(srow[0]):
+                            src_locked = True
+                            lock_proven_distinct = True
+                        else:
+                            ss, ts = _resolve_pg_schemas()
+                            if ss.lower() == ts.lower():
+                                raise ConfigError(
+                                    "refusing to run: source and target are the same PostgreSQL "
+                                    "database (schema '{}'). Copying between different schemas of "
+                                    "the same database is allowed, or point [target] at a "
+                                    "different database.".format(ts)
+                                )
+                            lock_proven_distinct = True
+            except ConfigError:
+                raise
+            except Exception:  # noqa: BLE001
+                lock_probe_attempted = False
+            finally:
+                if src_locked:
+                    try:
+                        source._q1("SELECT pg_advisory_unlock({})".format(lock_key))
+                    except Exception:  # noqa: BLE001
+                        pass
+                if tgt_locked:
+                    try:
+                        _query_one_optional(
+                            target, "SELECT pg_advisory_unlock({})".format(lock_key)
+                        )
+                    except Exception:  # noqa: BLE001
+                        pass
+
+        if not lock_proven_distinct and not lock_probe_attempted and src_dsn and tgt_dsn:
+            ss, ts = _resolve_pg_schemas()
+            s_db = src_db or "postgres"
+            t_db = tgt_db or "postgres"
+            if (
+                _canon_host(getattr(src_dsn, "host", None)) == _canon_host(getattr(tgt_dsn, "host", None))
+                and int(getattr(src_dsn, "port", 0) or 0) == int(getattr(tgt_dsn, "port", 0) or 0)
+                and s_db == t_db
+                and ss.lower() == ts.lower()
+            ):
+                raise ConfigError(
+                    "refusing to run: source and target point to the same PostgreSQL database "
+                    "'{}' and schema '{}' ({}:{})".format(
+                        t_db, ts, getattr(tgt_dsn, "host", ""), getattr(tgt_dsn, "port", "")
+                    )
+                )
+
+    # 3. MySQL check
+    if src_d == "mysql" and tgt_d == "mysql":
+        src_db = (
+            source_schema
+            or getattr(src_dsn, "schema", None)
+            or getattr(src_dsn, "database", None)
+            or ""
+        ).strip()
+        tgt_db = (target_schema or getattr(tgt_dsn, "dbname", None) or "").strip()
+
+        def _resolve_mysql_dbs() -> Tuple[str, str]:
+            sdb = src_db
+            tdb = tgt_db
+            if not sdb and hasattr(source, "_q1"):
+                try:
+                    row = source._q1("SELECT DATABASE()")
+                    if row and row[0]:
+                        sdb = str(row[0]).strip()
+                except Exception:  # noqa: BLE001
+                    pass
+            if not tdb and hasattr(target, "query"):
+                try:
+                    row = _query_one_optional(target, "SELECT DATABASE()")
+                    if row and row[0]:
+                        tdb = str(row[0]).strip()
+                except Exception:  # noqa: BLE001
+                    pass
+            return sdb, tdb
+
+        lock_proven_distinct = False
+        lock_probe_attempted = False
+        if hasattr(target, "query") and hasattr(source, "_q1"):
+            lock_probe_attempted = True
+            lock_name = "a2h_same_db_{}".format(secrets.token_hex(8))
+            tgt_locked = False
+            try:
+                trow = _query_one_optional(
+                    target, "SELECT GET_LOCK('{}', 0)".format(lock_name)
+                )
+                if trow and trow[0] is not None and int(trow[0]) == 1:
+                    tgt_locked = True
+                    srow = source._q1("SELECT IS_USED_LOCK('{}')".format(lock_name))
+                    if srow and srow[0] is not None:
+                        sdb, tdb = _resolve_mysql_dbs()
+                        if sdb and tdb and sdb.lower() == tdb.lower():
+                            raise ConfigError(
+                                "refusing to run: source and target are the same MySQL "
+                                "database ('{}')".format(tdb)
+                            )
+                    lock_proven_distinct = True
+            except ConfigError:
+                raise
+            except Exception:  # noqa: BLE001
+                lock_probe_attempted = False
+            finally:
+                if tgt_locked:
+                    try:
+                        _query_one_optional(
+                            target, "SELECT RELEASE_LOCK('{}')".format(lock_name)
+                        )
+                    except Exception:  # noqa: BLE001
+                        pass
+
+        if not lock_proven_distinct and not lock_probe_attempted and src_dsn and tgt_dsn:
+            sdb, tdb = _resolve_mysql_dbs()
+            if (
+                sdb
+                and tdb
+                and _canon_host(getattr(src_dsn, "host", None)) == _canon_host(getattr(tgt_dsn, "host", None))
+                and int(getattr(src_dsn, "port", 0) or 0) == int(getattr(tgt_dsn, "port", 0) or 0)
+                and sdb.lower() == tdb.lower()
+            ):
+                raise ConfigError(
+                    "refusing to run: source and target point to the same MySQL database '{}' ({}:{})".format(
+                        tdb, getattr(tgt_dsn, "host", ""), getattr(tgt_dsn, "port", "")
+                    )
+                )
+
+
+def _describe_drop_targets(
+    target: TargetDriver,
+    tables,
+    tname_fn: Callable[[str], str],
+    qtable_fn: Callable[[str], str],
+) -> Tuple[str, str, List[Tuple[str, Optional[int]]]]:
+    """Return ``(host, dbname, [(table_name, row_count_or_None), ...])`` before DROP."""
+    dsn = getattr(target, "dsn", None)
+    host = str(getattr(dsn, "host", "") or "<unknown>")
+    dbname = str(getattr(dsn, "dbname", "") or "<unknown>")
+    counts: List[Tuple[str, Optional[int]]] = []
+    has_query = hasattr(target, "query")
+    for t in tables:
+        tn = tname_fn(t.name)
+        cnt: Optional[int] = None
+        if has_query:
+            try:
+                rows = target.query("SELECT count(*) FROM {}".format(qtable_fn(tn)))
+                if rows and rows[0] and rows[0][0] is not None:
+                    cnt = int(rows[0][0])
+            except Exception:  # noqa: BLE001
+                cnt = None
+        counts.append((tn, cnt))
+    return host, dbname, counts
+
+
+def _parse_enum_labels(defn: str) -> Optional[List[str]]:
+    m = re.search(r"\bENUM\s*\((.*)\)", defn, re.IGNORECASE | re.DOTALL)
+    if not m:
+        return None
+    inner = m.group(1)
+    labels: List[str] = []
+    i = 0
+    n = len(inner)
+    while i < n:
+        while i < n and inner[i] in " \t\r\n,":
+            i += 1
+        if i >= n:
+            break
+        if inner[i] != "'":
+            return None
+        i += 1
+        buf: List[str] = []
+        while i < n:
+            ch = inner[i]
+            if ch == "'":
+                if i + 1 < n and inner[i + 1] == "'":
+                    buf.append("'")
+                    i += 2
+                    continue
+                i += 1
+                break
+            buf.append(ch)
+            i += 1
+        else:
+            return None
+        labels.append("".join(buf))
+    return labels
+
+
+def _norm_sql_frag(s: Optional[str]) -> str:
+    return re.sub(r"\s+", " ", (s or "").strip()).lower()
+
+
+def _parse_domain_spec(defn: str) -> Optional[Tuple[str, bool, Optional[str], List[str]]]:
+    m = re.search(r"\bCREATE\s+DOMAIN\s+.+?\s+AS\s+(.+?)\s*;?\s*$", defn, re.IGNORECASE | re.DOTALL)
+    if not m:
+        return None
+    body = m.group(1).strip()
+    checks: List[str] = []
+    for cm in re.finditer(r"\bCHECK\s*\(([^()]*(?:\([^()]*\)[^()]*)*)\)", body, re.IGNORECASE):
+        checks.append(_norm_sql_frag("CHECK ({})".format(cm.group(1))))
+    not_null = bool(re.search(r"\bNOT\s+NULL\b", body, re.IGNORECASE))
+    dm = re.search(r"\bDEFAULT\s+(.+?)(?=\s+\b(?:NOT\s+NULL|NULL|CONSTRAINT|CHECK)\b|$)", body, re.IGNORECASE)
+    default_expr = _norm_sql_frag(dm.group(1)) if dm else None
+    base_part = re.split(r"\s+\b(?:DEFAULT|NOT\s+NULL|NULL|CONSTRAINT|CHECK)\b", body, maxsplit=1, flags=re.IGNORECASE)[0]
+    return _norm_sql_frag(base_part), not_null, default_expr, sorted(checks)
+
+
+def _split_schema_and_name(raw_name: str) -> Tuple[Optional[str], str]:
+    parts = raw_name.split(".")
+    if len(parts) >= 2:
+        return parts[-2].strip('"'), parts[-1].strip('"')
+    return None, raw_name.strip('"')
+
+
+def _query_optional_ddl(target: TargetDriver, sql: str, *, in_txn: bool) -> List[Tuple]:
+    if not in_txn:
+        return list(target.query(sql))
+    target.execute("SAVEPOINT _a2h_ddl_probe_sp")
+    try:
+        rows = list(target.query(sql))
+    except Exception:
+        target.execute("ROLLBACK TO SAVEPOINT _a2h_ddl_probe_sp")
+        raise
+    else:
+        target.execute("RELEASE SAVEPOINT _a2h_ddl_probe_sp")
+        return rows
+
+
+def _reconcile_user_type(
+    target: TargetDriver,
+    ut,
+    *,
+    tname_fn: Callable[[str], str],
+    src_table_names: Set[str],
+    in_txn: bool,
+) -> str:
+    """Create *ut* if absent, reuse if identical, or fail listing external dependents (A2H-X07).
+
+    Never runs ``DROP TYPE ... CASCADE`` or ``DROP DOMAIN ... CASCADE``.
+    """
+    if not hasattr(target, "query"):
+        _exec_optional_ddl(target, ut.definition, in_txn=in_txn)
+        return "created"
+    schema_part, bare_name = _split_schema_and_name(tname_fn(ut.name))
+    esc_name = bare_name.replace("'", "''")
+    try:
+        if schema_part:
+            esc_schema = schema_part.replace("'", "''")
+            ns_cond = "n.nspname = '{}'".format(esc_schema)
+        else:
+            ns_cond = "n.nspname = current_schema()"
+        rows = _query_optional_ddl(
+            target,
+            "SELECT t.oid, t.typtype, t.typnotnull, t.typdefault, "
+            "CASE WHEN t.typbasetype <> 0 THEN pg_catalog.format_type(t.typbasetype, t.typtypmod) ELSE '' END "
+            "FROM pg_catalog.pg_type t "
+            "JOIN pg_catalog.pg_namespace n ON n.oid = t.typnamespace "
+            "WHERE {} AND t.typname = '{}'".format(ns_cond, esc_name),
+            in_txn=in_txn,
+        )
+    except Exception:  # noqa: BLE001 - target lacks pg_type catalog
+        _exec_optional_ddl(target, ut.definition, in_txn=in_txn)
+        return "created"
+
+    if not rows:
+        _exec_optional_ddl(target, ut.definition, in_txn=in_txn)
+        return "created"
+
+    type_oid, typtype, typnotnull, typdefault, base_fmt = rows[0]
+    typtype_s = str(typtype or "").strip().lower()
+    if typtype_s == "e":
+        src_labels = _parse_enum_labels(ut.definition)
+        try:
+            label_rows = _query_optional_ddl(
+                target,
+                "SELECT enumlabel FROM pg_catalog.pg_enum "
+                "WHERE enumtypid = {} ORDER BY enumsortorder".format(int(type_oid)),
+                in_txn=in_txn,
+            )
+            existing_labels = [str(r[0]) for r in label_rows]
+        except Exception:  # noqa: BLE001
+            existing_labels = []
+        if src_labels is not None and existing_labels == src_labels:
+            return "reused"
+        diff_desc = "existing enum labels {} differ from source {}".format(
+            existing_labels, src_labels
+        )
+    elif typtype_s == "d":
+        src_spec = _parse_domain_spec(ut.definition)
+        try:
+            chk_rows = _query_optional_ddl(
+                target,
+                "SELECT pg_catalog.pg_get_constraintdef(oid) FROM pg_catalog.pg_constraint "
+                "WHERE contypid = {} ORDER BY conname".format(int(type_oid)),
+                in_txn=in_txn,
+            )
+            existing_checks = sorted(_norm_sql_frag(str(r[0])) for r in chk_rows)
+        except Exception:  # noqa: BLE001
+            existing_checks = []
+        existing_spec = (
+            _norm_sql_frag(str(base_fmt)),
+            bool(typnotnull),
+            _norm_sql_frag(str(typdefault)) if typdefault is not None else None,
+            existing_checks,
+        )
+        if src_spec is not None and existing_spec == src_spec:
+            return "reused"
+        diff_desc = "existing domain {} differs from source {}".format(existing_spec, src_spec)
+    else:
+        diff_desc = "existing type '{}' (typtype={}) conflicts with source definition".format(
+            ut.name, typtype_s
+        )
+
+    deps: List[str] = []
+    try:
+        dep_rows = _query_optional_ddl(
+            target,
+            "SELECT DISTINCT n.nspname, c.relname, a.attname, c.relkind "
+            "FROM pg_catalog.pg_depend d "
+            "JOIN pg_catalog.pg_class c ON c.oid = d.objid "
+            "JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
+            "LEFT JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid AND a.attnum = d.objsubid AND d.objsubid > 0 "
+            "WHERE d.refclassid = 'pg_catalog.pg_type'::regclass "
+            "  AND d.refobjid = {} "
+            "  AND d.classid = 'pg_catalog.pg_class'::regclass "
+            "  AND d.deptype IN ('n', 'a', 'i') "
+            "  AND c.relkind IN ('r', 'p', 'v', 'm', 'f')".format(int(type_oid)),
+            in_txn=in_txn,
+        )
+        for nsp, rel, att, _rk in dep_rows:
+            rel_fqn = "{}.{}".format(nsp, rel) if nsp else str(rel)
+            if str(rel).lower() in src_table_names or rel_fqn.lower() in src_table_names:
+                continue
+            deps.append("{}.{}".format(rel_fqn, att) if att else rel_fqn)
+    except Exception:  # noqa: BLE001
+        pass
+
+    kind_label = "domain" if ut.kind == "domain" else "type"
+    dep_msg = (
+        "; external dependent objects: {}".format(", ".join(sorted(set(deps))))
+        if deps
+        else ""
+    )
+    raise Any2HeliosError(
+        "refusing to DROP {} '{}' CASCADE ({}){}. Resolve or align the existing {} "
+        "explicitly before migrating.".format(kind_label, ut.name, diff_desc, dep_msg, kind_label)
+    )
 
 
 def _quote_table_for(dialect: str, name: str) -> str:
@@ -162,6 +697,8 @@ def _order_views(views):
 class MigrateStats:
     tables: int = 0
     rows: Dict[str, int] = field(default_factory=dict)
+    rows_loaded_this_run: Dict[str, int] = field(default_factory=dict)
+    rows_skipped: Dict[str, int] = field(default_factory=dict)
     load_mode: str = ""
     warnings: List[str] = field(default_factory=list)
     failed_chunks: int = 0  # >0 means the data load is INCOMPLETE (not a clean migrate)
@@ -178,6 +715,14 @@ class MigrateStats:
     @property
     def total_rows(self) -> int:
         return sum(self.rows.values())
+
+    @property
+    def total_rows_loaded(self) -> int:
+        return sum(self.rows_loaded_this_run.values())
+
+    @property
+    def total_rows_skipped(self) -> int:
+        return sum(self.rows_skipped.values())
 
 
 def _exec_optional_ddl(
@@ -396,7 +941,9 @@ def migrate(
     parallelism: int = 1,
     chunks_per_worker: int = 2,
     do_schema: bool = True,  # False on resume: skip DDL, continue the data load
+    on_before_drop: Optional[Callable[[str, str, List[Tuple[str, Optional[int]]]], None]] = None,
 ) -> MigrateStats:
+    assert_distinct_source_and_target(source, target, source_schema=schema)
     stats = MigrateStats()
     src = source.introspect_schema(schema)
     # Probe only if the caller hasn't already (respects a forced capability set).
@@ -524,7 +1071,24 @@ def migrate(
     # Secondary indexes are deferred AFTER data load (alongside FKs) so Wave 5C
     # SstFileWriter bulk COPY runs with zero secondary ART indexes during load.
     if do_schema:
+        src_table_names = {tname(t.name).lower() for t in src.tables} | {
+            t.fqn.lower() for t in src.tables
+        }
         if drop_existing:
+            drop_host, drop_db, drop_counts = _describe_drop_targets(
+                target, src.tables, tname, qtable
+            )
+            if on_before_drop is not None:
+                on_before_drop(drop_host, drop_db, drop_counts)
+            _LOG.info(
+                "dropping existing target objects on host=%s db=%s: %s",
+                drop_host,
+                drop_db,
+                ", ".join(
+                    "{} ({} rows)".format(tn, "?" if c is None else c)
+                    for tn, c in drop_counts
+                ),
+            )
             for t in reversed(src.tables):
                 cascade = "" if is_mysql else " CASCADE"
                 target.execute("DROP TABLE IF EXISTS {}{}".format(qtable(tname(t.name)), cascade))
@@ -535,17 +1099,6 @@ def migrate(
                             "DROP SEQUENCE IF EXISTS {}".format(qtable(tname(seq.name))))
                     except Exception:  # noqa: BLE001
                         break
-                if not is_oracle:
-                    for ut in reversed(src_types):
-                        kind_kw = "DOMAIN" if ut.kind == "domain" else "TYPE"
-                        try:
-                            target.execute(
-                                "DROP {} IF EXISTS {} CASCADE".format(
-                                    kind_kw, qtable(tname(ut.name))
-                                )
-                            )
-                        except Exception:  # noqa: BLE001
-                            break
 
         if use_tx_ddl:
             target.begin()
@@ -565,8 +1118,16 @@ def migrate(
             if not is_oracle and not is_mysql:
                 for ut in src_types:
                     try:
-                        _exec_optional_ddl(target, ut.definition, in_txn=use_tx_ddl)
+                        _reconcile_user_type(
+                            target,
+                            ut,
+                            tname_fn=tname,
+                            src_table_names=src_table_names,
+                            in_txn=use_tx_ddl,
+                        )
                         stats.types += 1
+                    except Any2HeliosError:
+                        raise
                     except Exception as e:  # noqa: BLE001
                         stats.warnings.append("type {}: {}".format(ut.name, e))
 
@@ -636,7 +1197,7 @@ def migrate(
                     pass
         loader = ResumableLoader(cfg, src, manifest_path, run_id, parallelism=parallelism,
                                  use_copy=use_copy, preserve_case=preserve_case,
-                                 fresh=drop_existing,
+                                 fresh=do_schema,
                                  concurrent_writes=caps.concurrent_writes,
                                  batch_size=batch_size, chunks_per_worker=chunks_per_worker,
                                  capabilities=caps)
@@ -644,6 +1205,16 @@ def migrate(
         by_fqn = {t.fqn: t.name for t in src.tables}
         for fqn, n in ls.rows.items():
             stats.rows[by_fqn.get(fqn, fqn)] = n
+        loaded_map = getattr(ls, "rows_loaded_this_run", None)
+        skipped_map = getattr(ls, "rows_skipped", None)
+        if loaded_map is not None:
+            for fqn, n in loaded_map.items():
+                stats.rows_loaded_this_run[by_fqn.get(fqn, fqn)] = n
+        else:
+            stats.rows_loaded_this_run = dict(stats.rows)
+        if skipped_map is not None:
+            for fqn, n in skipped_map.items():
+                stats.rows_skipped[by_fqn.get(fqn, fqn)] = n
         stats.warnings.extend(ls.warnings)
         stats.failed_chunks = max(0, ls.chunks_total - ls.chunks_loaded)
     else:
@@ -666,6 +1237,7 @@ def migrate(
             else:
                 n = target.insert_rows(tname(t.name), tgt_cols, rows)
             stats.rows[t.name] = n
+            stats.rows_loaded_this_run[t.name] = n
 
     # --- post-data DDL: deferred PKs, secondary indexes, FKs, routines, views, mviews, triggers ---
     if use_tx_ddl:

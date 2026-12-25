@@ -151,6 +151,26 @@ class PostgresAdapter(SourceAdapter):
             self._conn = psycopg.connect(**kw)
             # Text-format params keep extraction portable across PG-wire servers.
             self._conn.prepare_threshold = None
+            # Disable row-level security filtering like pg_dump so a restricted
+            # role fails loudly with BYPASSRLS guidance instead of silently
+            # migrating only visible rows (A2H-X04). Ignore only unsupported
+            # parameter errors on thin PG-wire servers such as HeliosDB-Lite/Nano.
+            try:
+                self._conn.execute("SET row_security = off")
+            except Exception as rls_exc:  # noqa: BLE001
+                sqlstate = getattr(rls_exc, "sqlstate", None)
+                msg = str(rls_exc).lower()
+                if sqlstate == "42704" or "unrecognized configuration parameter" in msg or "not supported" in msg:
+                    pass
+                elif "row-level security" in msg or "row_security" in msg or sqlstate == "42501":
+                    raise SourceConnectionError(
+                        "source user '{}' cannot disable row_security (SET row_security = off failed); "
+                        "grant BYPASSRLS (or use a superuser) to avoid silently missing rows: {}".format(
+                            self.dsn.user, rls_exc
+                        )
+                    ) from rls_exc
+                else:
+                    raise
             # Pin search_path to the source schema so the deliberately-unqualified
             # data reads (HeliosDB-as-source returns 0 rows for schema-qualified
             # refs) resolve to THIS schema — not a same-named table earlier in the
@@ -162,10 +182,24 @@ class PostgresAdapter(SourceAdapter):
                         "SET search_path TO {}".format(quote_ident(self.dsn.schema)))
                 except Exception:  # noqa: BLE001
                     pass
+        except SourceConnectionError:
+            raise
         except Exception as e:  # noqa: BLE001
             raise SourceConnectionError(
                 "could not connect to PostgreSQL-wire server at {}:{} as {}: {}".format(
                     self.dsn.host, self.dsn.port, self.dsn.user, e)) from e
+
+    def _maybe_wrap_rls_error(self, exc: Exception, table_name: Optional[str] = None) -> Exception:
+        msg = str(exc).lower()
+        if "row-level security" in msg or "row_security" in msg:
+            where = " on table '{}'".format(table_name) if table_name else ""
+            return IntrospectionError(
+                "source user '{}' is subject to row-level security{}; "
+                "grant BYPASSRLS (or use a superuser) to migrate all rows: {}".format(
+                    self.dsn.user, where, exc
+                )
+            )
+        return exc
 
     def close(self) -> None:
         if self._conn is not None:
@@ -1011,15 +1045,27 @@ class PostgresAdapter(SourceAdapter):
     # --- extraction ------------------------------------------------------
     def exact_row_count(self, table: Table) -> int:
         ns = table.schema or self.default_schema()
-        row = self._q1("SELECT count(*) FROM {}".format(table_ref(ns, table.name)))
+        try:
+            row = self._q1("SELECT count(*) FROM {}".format(table_ref(ns, table.name)))
+        except Exception as e:  # noqa: BLE001
+            wrapped = self._maybe_wrap_rls_error(e, table.name)
+            if wrapped is not e:
+                raise wrapped from e
+            raise
         return int(row[0]) if row and row[0] is not None else 0
 
     def numeric_pk_bounds(self, table: Table, pk_col: str):
         ns = table.schema or self.default_schema()
         # Bare (unquoted-when-safe) column + table: HeliosDB returns NULL for a
         # quoted MIN("emp_id"), but resolves the bare form.
-        row = self._q1("SELECT MIN({c}), MAX({c}) FROM {t}".format(
-            c=quote_ident(pk_col), t=table_ref(ns, table.name)))
+        try:
+            row = self._q1("SELECT MIN({c}), MAX({c}) FROM {t}".format(
+                c=quote_ident(pk_col), t=table_ref(ns, table.name)))
+        except Exception as e:  # noqa: BLE001
+            wrapped = self._maybe_wrap_rls_error(e, table.name)
+            if wrapped is not e:
+                raise wrapped from e
+            raise
         if not row or row[0] is None:
             return None
         try:
@@ -1049,7 +1095,13 @@ class PostgresAdapter(SourceAdapter):
         # batch, keeping the generator contract (and memory bounded for the row
         # sizes this tool moves). Stock PostgreSQL works the same way.
         with self.conn.cursor() as cur:
-            cur.execute(sql)
+            try:
+                cur.execute(sql)
+            except Exception as e:  # noqa: BLE001
+                wrapped = self._maybe_wrap_rls_error(e, table.name)
+                if wrapped is not e:
+                    raise wrapped from e
+                raise
             while True:
                 batch = cur.fetchmany(arraysize)
                 if not batch:

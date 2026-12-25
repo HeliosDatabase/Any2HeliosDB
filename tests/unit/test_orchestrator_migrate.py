@@ -251,7 +251,7 @@ def test_resumable_path_threads_knobs_and_reports_partial_load(monkeypatch):
     assert kw["batch_size"] == 321
     assert kw["use_copy"] is True
     assert kw["preserve_case"] is False
-    assert kw["fresh"] is False                       # fresh == drop_existing
+    assert kw["fresh"] is True                        # do_schema=True always plans fresh (A2H-X02)
     assert kw["concurrent_writes"] is False           # threaded from caps
     # rows re-keyed from fqn back to the source table name
     assert stats.rows == {"dept": 5, "emp": 3}
@@ -260,6 +260,22 @@ def test_resumable_path_threads_knobs_and_reports_partial_load(monkeypatch):
     assert "a warning" in stats.warnings
     # FKs dropped BEFORE the chunked load (so per-chunk range deletes are FK-safe)
     assert any("DROP CONSTRAINT IF EXISTS" in s for s in tgt.executed)
+
+
+def test_resumable_path_resume_reuses_plan(monkeypatch):
+    from any2heliosdb.core import loader as loader_mod
+    src = FakeSource(_schema())
+    tgt = FakeTarget(_caps())
+    captured = {}
+    ls = types.SimpleNamespace(rows={"hr.dept": 1, "hr.emp": 1}, warnings=[],
+                               chunks_total=4, chunks_loaded=4)
+    monkeypatch.setattr(loader_mod, "ResumableLoader",
+                        _fake_loader_factory(captured, ls))
+    stats = migrate(src, tgt, schema="hr", cfg=object(),
+                    manifest_path="/tmp/m.db", run_id="r",
+                    drop_existing=False, do_schema=False)
+    assert stats.failed_chunks == 0
+    assert captured["kw"]["fresh"] is False           # resume (do_schema=False) reuses plan
 
 
 def test_resumable_path_clean_load_has_zero_failed_chunks(monkeypatch):

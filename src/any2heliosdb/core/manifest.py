@@ -427,6 +427,24 @@ class Manifest:
             "UPDATE tables SET status='pending', total_chunks=0 WHERE run_id=?", (run_id,))
         self._db.commit()
 
+    def reset_table_chunks(self, run_id: str, table_fqn: str) -> None:
+        """Reset all chunks of one table back to pending (rows_loaded=0).
+
+        Used when resuming finds a table empty on the target despite prior
+        LOADED rows recorded in the manifest, so the loader reloads it instead
+        of skipping empty target tables.
+        """
+        self._db.execute(
+            "UPDATE chunks SET state=?, rows_loaded=0, error=NULL "
+            "WHERE run_id=? AND table_fqn=?",
+            (PENDING, run_id, table_fqn),
+        )
+        self._db.execute(
+            "UPDATE tables SET status='pending' WHERE run_id=? AND table_fqn=?",
+            (run_id, table_fqn),
+        )
+        self._db.commit()
+
     def recover(self, run_id: str) -> int:
         """Reset in_progress chunks to pending; return how many were reset."""
         cur = self._db.execute(

@@ -7,6 +7,7 @@ factored out so it is unit/integration testable without the prompts.
 """
 from __future__ import annotations
 
+import os
 from typing import Dict
 
 from rich.console import Console
@@ -145,10 +146,24 @@ def _prompt_target() -> TargetConfig:
 
 def run_wizard(config_path: str = "config.toml") -> None:
     console.print("[bold cyan]Any2HeliosDB setup wizard[/bold cyan]")
+    if os.path.exists(config_path):
+        if not Confirm.ask(
+            "{} already exists. Overwrite it?".format(config_path), default=False
+        ):
+            console.print("[yellow]aborted — existing config preserved.[/yellow]")
+            return
     src_cfg = _prompt_source()
     tgt_cfg = _prompt_target()
     output_dir = Prompt.ask("output_dir", default="./migration_output")
-    cfg = ProjectConfig(source=src_cfg, target=tgt_cfg, options=Options(output_dir=output_dir))
+    drop_existing = Confirm.ask(
+        "Drop existing target tables before migrate (options.drop_existing)?",
+        default=True,
+    )
+    cfg = ProjectConfig(
+        source=src_cfg,
+        target=tgt_cfg,
+        options=Options(output_dir=output_dir, drop_existing=drop_existing),
+    )
 
     console.print("\n[bold]Running smoke test...[/bold]")
     try:
