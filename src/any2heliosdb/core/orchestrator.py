@@ -1064,8 +1064,10 @@ def _is_pk_already_exists_error(exc: Exception) -> bool:
     msg = str(exc).lower()
     return (
         "multiple primary keys" in msg
-        or "already exists" in msg
-        or "duplicate key" in msg and "constraint" in msg
+        or (
+            "already exists" in msg
+            and ("primary key" in msg or "constraint" in msg or "pkey" in msg)
+        )
     )
 
 
@@ -1093,7 +1095,7 @@ def migrate(
     if not src.tables and not allow_empty:
         raise ValueError(
             "source schema {!r} contains 0 tables (pass --allow-empty to permit)".format(
-                schema or src.name
+                schema or getattr(src, "name", "")
             )
         )
     if registry is not None and hasattr(registry, "unmatched_modify_type_keys"):
@@ -1153,7 +1155,6 @@ def migrate(
         and not getattr(caps, "proxy_sharded", False)
         and not on_branch
         and do_schema
-        and drop_existing
     )
 
     def tname(name: str) -> str:
@@ -1267,7 +1268,7 @@ def migrate(
             )
             if conflicts:
                 raise Any2HeliosError(
-                    "refusing to overwrite existing target object(s) while [options] drop_existing = false: {}. "
+                    "refusing to overwrite existing target object(s) while options.drop_existing = false: {}. "
                     "Set drop_existing = true to drop and recreate them, or run `a2h resume` to continue an interrupted load."
                     .format(", ".join(conflicts))
                 )

@@ -9,10 +9,10 @@ referential cloning (`a2h clone` → `.nano`), per-table readiness & licensing s
 `mcp-name: io.github.HeliosDatabase/any2heliosdb`
 
 The CLI is **`a2h`**. Sources: **Oracle, MySQL, PostgreSQL, SQL Server, and SQLite**
-(stdlib `sqlite3`, zero extra deps). Primary runnable targets: **HeliosDB-Nano (`v5.0.1–5.3`)**
+(stdlib `sqlite3`, zero extra deps). Primary runnable targets: **HeliosDB-Nano (`v5.0.1–5.6`)**
 over PostgreSQL wire (with Wave 5C `SstFileWriter` bulk `COPY`, streaming text + binary `COPY FROM STDIN`,
 `bulk_load_mode`, pure-Rust PG 18 extensions, unified PG/MySQL procedural execution, and CoW `EPHEMERAL` branches) or embedded `.nano` (`nano_embedded`),
-**HeliosProxy (`v3.3.2`)** sharded clusters, and **stock PostgreSQL 14–18** —
+**HeliosProxy (`v3.3.2–3.6.1`)** sharded clusters, and **stock PostgreSQL 14–18** —
 plus a **MySQL 8** target for heterogeneous / migrate-back flows.
 
 ```bash
@@ -61,13 +61,12 @@ CDC), `[mssql]` (pyodbc + an ODBC driver), `[mcp]` (the MCP server SDK),
 option), or `[all]`. Python 3.9+; core deps are light (`psycopg[binary]`, `typer`,
 `rich`, `jinja2`, `tomli`/`tomli-w`). Verify your environment with `a2h doctor`.
 
-> **PyPI caveat.** The `nano-manifest` extra pulls `heliosdb-nano-embedded`,
-> which is **not yet published to PyPI**, so `pip install
-> any2heliosdb[nano-manifest]` cannot resolve from PyPI today — install that
-> wheel out-of-band (or from a local index) first, or stay on the default
-> `manifest_backend = "sqlite"` (stdlib, zero extra deps). `[all]` deliberately
-> **excludes** it for exactly that reason: `[all]` and every other extra install
-> cleanly from PyPI. It rejoins `[all]` once the wheel is published.
+> **Embedded Nano extra.** `heliosdb-nano-embedded 5.6.0` is published on PyPI
+> for **Python 3.10+** (verified with Python 3.11, `linux/x86_64`), so
+> `pip install 'any2heliosdb[nano-manifest]'` and
+> `pip install 'any2heliosdb[nano-embedded]'` install directly from PyPI on
+> Python 3.10+. Both extras remain excluded from `[all]` only while Python 3.9
+> stays supported; the default `manifest_backend = "sqlite"` needs no extra deps.
 
 > Developing on a checkout? Use an editable install instead:
 > `pip install -e ".[all,dev]"`.
@@ -119,8 +118,8 @@ incremental (`ORA_ROWSCN`) after. **MySQL** capture is **log-based binlog**,
 **SQLite** capture is **snapshot-diff** (`sqlite_diff`) — all emitting
 real I/U/D events, including FK-ordered deletes. Apply is an idempotent upsert
 (`INSERT … ON CONFLICT … DO UPDATE`), so re-running a trail slice never
-duplicates. Oracle LogMiner and SQL Server CDC are on the
-[roadmap](docs/cdc.md), built on the same Extract → trail → Replicat spine, and
+duplicates. Oracle LogMiner and SQL Server native CDC are **experimental** (built on the same
+Extract → trail → Replicat spine; see [docs/cdc.md](docs/cdc.md)), and
 heterogeneous "migrate-back" sinks (HeliosDB → MySQL) are already supported.
 
 ---
@@ -136,7 +135,7 @@ heterogeneous "migrate-back" sinks (HeliosDB → MySQL) are already supported.
 
 ### Source dialect × runnable target matrix
 
-| Source | HeliosDB-Nano (`v5.0.1–5.3`) / HeliosProxy (`v3.3.2`) | Stock PostgreSQL (14–18) | MySQL 8 (migrate-back) |
+| Source | HeliosDB-Nano (`v5.0.1–5.6`) / HeliosProxy (`v3.3.2–3.6.1`) | Stock PostgreSQL (14–18) | MySQL 8 (migrate-back) |
 |---|---|---|---|
 | **Oracle 21c** | `psycopg` ✅ · `nano_embedded` ✅ | `psycopg` ✅ | `mysql` ✅ |
 | **MySQL 8** | `psycopg` ✅ · `nano_embedded` ✅ | `psycopg` ✅ | — |
@@ -147,7 +146,7 @@ heterogeneous "migrate-back" sinks (HeliosDB → MySQL) are already supported.
 The primary PG-wire driver is **`psycopg`**, so `a2h` doubles as an
 `Oracle / MySQL / SQL Server → Stock PostgreSQL 14–18` migrator (see
 [migration/to-postgresql.md](docs/migration/to-postgresql.md)) alongside
-**HeliosDB-Nano `v5.0.1–5.3`** (`psycopg` PG-wire or `nano_embedded` in-process).
+**HeliosDB-Nano `v5.0.1–5.6`** (`psycopg` PG-wire or `nano_embedded` in-process).
 **PostgreSQL** as a *source* is validated against real PostgreSQL (Pagila — 65k
 rows, `timestamptz`, arrays, composite PKs, declarative partitions).
 
@@ -160,8 +159,8 @@ ODBC driver).
 MySQL → HeliosDB-Nano / PostgreSQL is validated end-to-end (migrate +
 `test` / `test-count` / `test-data`): `information_schema` introspection,
 `TINYINT(1)` → `BOOLEAN`, `''` preserved (MySQL doesn't fold it to NULL),
-BLOB/unicode intact. CDC capture covers **Oracle** (SCN-watermark and **LogMiner**), **MySQL
-binlog**, **PostgreSQL logical decoding** (`test_decoding`), **SQL Server** native CDC (`mssql_cdc`),
+BLOB/unicode intact. CDC capture covers **Oracle** (SCN-watermark; **LogMiner** experimental), **MySQL
+binlog**, **PostgreSQL logical decoding** (`test_decoding`), **SQL Server** native CDC (`mssql_cdc`, experimental),
 and **SQLite snapshot-diff** (`sqlite_diff`); see [docs/cdc.md](docs/cdc.md).
 
 Minimum target floors (full details in
@@ -179,7 +178,7 @@ needed.
 
 ### Feature support per runnable target
 
-| Capability | HeliosDB-Nano (`v5.0.1–5.3`, `psycopg`) | HeliosDB-Nano (`nano_embedded`) | Stock PostgreSQL (14–18, `psycopg`) |
+| Capability | HeliosDB-Nano (`v5.0.1–5.6`, `psycopg`) | HeliosDB-Nano (`nano_embedded`) | Stock PostgreSQL (14–18, `psycopg`) |
 |---|---|---|---|
 | Schema DDL (tables, sequences, indexes, FKs, views) | ✅ | ✅ | ✅ |
 | Bulk load | ✅ Text & Binary `COPY` + `bulk_load_mode` | ✅ Batched `execute_many` + `flush` | ✅ Text & Binary `COPY` |
@@ -207,7 +206,7 @@ a PostgreSQL-wire source adapter reads HeliosDB-Nano (or PostgreSQL) *out*, and 
 ## The target drivers
 
 - **`psycopg`** (default) — PostgreSQL wire via psycopg v3. Supports
-  **HeliosDB-Nano `v5.0.1–5.3`** (including OID-verified binary `COPY` and
+  **HeliosDB-Nano `v5.0.1–5.6`** (including OID-verified binary `COPY` and
   `bulk_load_mode`) and **Stock PostgreSQL 14–18**.
 - **`nano_embedded`** — in-process `heliosdb_nano.EmbeddedDatabase` driver
   writing directly to a local `.nano` RocksDB directory via `execute_many()` +
@@ -219,9 +218,9 @@ a PostgreSQL-wire source adapter reads HeliosDB-Nano (or PostgreSQL) *out*, and 
 Pick the driver in `[target].driver` (`"psycopg"`, `"nano_embedded"`, `"mysql"`,
 or `"native"`); see [configuration](docs/guides/configuration.md#driver-selection).
 
-### HeliosProxy `v3.3.2` sharded clusters & zero-downtime cutover
+### HeliosProxy `v3.3.2–3.6.1` sharded clusters & zero-downtime cutover
 
-When targeting **HeliosProxy (`v3.3.2`)**, `a2h` auto-detects `[sharding]` via
+When targeting **HeliosProxy (`v3.3.2–3.6.1`)**, `a2h` auto-detects `[sharding]` via
 `EXPLAIN (HELIOS, FORMAT JSON) SELECT 1`:
 - Routes `sharded` tables through `CopySplit` text `COPY` and `reference` / `local`
   tables through literal `INSERT` broadcast across every shard.

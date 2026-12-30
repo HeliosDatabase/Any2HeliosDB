@@ -30,7 +30,7 @@ from any2heliosdb.core.catalog_model import (
 )
 from any2heliosdb.core.manifest import Manifest
 from any2heliosdb.core.orchestrator import migrate
-from any2heliosdb.errors import Any2HeliosError, ConfigError
+from any2heliosdb.errors import Any2HeliosError, ConfigError, IntrospectionError
 from any2heliosdb.proxy.cutover import _check_parity
 from any2heliosdb.sandbox.branch import sandbox_branch_session
 from any2heliosdb.sources.base import SourceDsn
@@ -72,6 +72,9 @@ class _FakeSource:
     def stream_rows(self, table: Table, columns, where=None, arraysize=1000):
         return iter(self._rows)
 
+    def close(self) -> None:
+        pass
+
 
 class _FakeTarget:
     dialect = "postgres"
@@ -83,7 +86,7 @@ class _FakeTarget:
         query_fn=None,
         fail_pk: bool = False,
     ) -> None:
-        self.capabilities = caps or CapabilityMatrix(edition=Edition.POSTGRESQL, copy_from_stdin=False)
+        self.capabilities = caps or CapabilityMatrix(edition=Edition.POSTGRES, copy_from_stdin=False)
         self.executed: List[str] = []
         self.inserted: List[Tuple[str, int]] = []
         self._query_fn = query_fn
@@ -112,6 +115,9 @@ class _FakeTarget:
 
     def describe_columns(self, target_table: str) -> List[str]:
         return ["id", "val"]
+
+    def close(self) -> None:
+        pass
 
 
 # --- X08: PG UUID/non-numeric PK bounds + SQLite non-int value ----------------
@@ -347,7 +353,7 @@ def test_x23_empty_schema_rejected_unless_allow_empty(monkeypatch):
     adapter.default_schema = lambda: "public"
     adapter._try_qall = lambda sql, *params: []
     adapter._qall = lambda sql, *params: []
-    with pytest.raises(ValueError, match="does not exist"):
+    with pytest.raises((IntrospectionError, ValueError), match="does not exist"):
         adapter.introspect_schema("pubic")
 
     monkeypatch.setattr("any2heliosdb.config.store.build_source_adapter", lambda c: _FakeSource(empty))
@@ -406,10 +412,10 @@ def test_a2h23_deferred_pk_persisted_resumed_and_validated():
         assert fail_stats.failed_pks == 1
 
     # run_test detects a missing PK when catalog query is available.
-    no_pk_tgt = _FakeTarget(query_fn=lambda sql: [])
+    no_pk_tgt = _FakeTarget(query_fn=lambda sql: [("cust", None)])
     res = run_test(schema, no_pk_tgt)
     assert not res.passed
     assert any("primary key mismatch" in e.message for e in res.errors)
 
-    has_pk_tgt = _FakeTarget(query_fn=lambda sql: [("id",)])
+    has_pk_tgt = _FakeTarget(query_fn=lambda sql: [("cust", "id")])
     assert run_test(schema, has_pk_tgt).passed

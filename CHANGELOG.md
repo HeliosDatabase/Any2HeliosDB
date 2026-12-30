@@ -3,7 +3,7 @@
 All notable changes to Any2HeliosDB are documented here. This project adheres to
 [Semantic Versioning](https://semver.org/).
 
-## [1.7.1] — Unreleased
+## [1.7.1] — 2026-12-30
 
 ### Changed (Behaviour Change)
 - **`[options] drop_existing` now defaults to `false` (was `true`).**

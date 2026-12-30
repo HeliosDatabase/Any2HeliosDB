@@ -183,7 +183,7 @@ def test_orchestrator_threads_batch_size_into_loader(tmp_path, monkeypatch):
 
     monkeypatch.setattr(loader_mod, "ResumableLoader", _FakeLoader)
     run_migrate(_FakeSource(), _FakeTarget(), cfg=object(),
-                manifest_path=str(tmp_path / "m.db"), run_id="r", batch_size=777)
+                manifest_path=str(tmp_path / "m.db"), run_id="r", batch_size=777, allow_empty=True)
     assert captured["batch_size"] == 777
 
 
@@ -293,5 +293,5 @@ def test_orchestrator_threads_chunks_per_worker_into_loader(tmp_path, monkeypatc
 
     monkeypatch.setattr(loader_mod, "ResumableLoader", _FakeLoader)
     run_migrate(_FakeSource(), _FakeTarget(), cfg=object(),
-                manifest_path=str(tmp_path / "m.db"), run_id="r", chunks_per_worker=5)
+                manifest_path=str(tmp_path / "m.db"), run_id="r", chunks_per_worker=5, allow_empty=True)
     assert captured["chunks_per_worker"] == 5

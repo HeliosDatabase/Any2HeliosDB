@@ -38,21 +38,30 @@ def _target_pk_columns(
     try:
         if dialect == "mysql":
             rows = target.query(
-                "SELECT column_name FROM information_schema.key_column_usage "
-                "WHERE table_schema = DATABASE() AND table_name = '{}' "
-                "AND constraint_name = 'PRIMARY' ORDER BY ordinal_position".format(tn)
+                "SELECT t.table_name, k.column_name "
+                "FROM information_schema.tables t "
+                "LEFT JOIN information_schema.key_column_usage k "
+                "  ON k.table_schema = t.table_schema AND k.table_name = t.table_name "
+                " AND k.constraint_name = 'PRIMARY' "
+                "WHERE t.table_schema = DATABASE() AND t.table_name = '{}' "
+                "ORDER BY k.ordinal_position".format(tn)
             )
-            return [str(r[0]).lower() for r in rows if r and r[0]]
+            if not rows:
+                return None
+            return [str(r[1]).lower() for r in rows if len(r) >= 2 and r[1]]
         if dialect == "postgres":
             rows = target.query(
-                "SELECT a.attname FROM pg_catalog.pg_index i "
-                "JOIN pg_catalog.pg_class c ON c.oid = i.indrelid "
+                "SELECT c.relname, a.attname "
+                "FROM pg_catalog.pg_class c "
                 "JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
-                "JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid AND a.attnum = ANY(i.indkey) "
-                "WHERE i.indisprimary AND n.nspname = current_schema() AND c.relname = '{}' "
+                "LEFT JOIN pg_catalog.pg_index i ON i.indrelid = c.oid AND i.indisprimary "
+                "LEFT JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid AND a.attnum = ANY(i.indkey) "
+                "WHERE n.nspname = current_schema() AND c.relname = '{}' "
                 "ORDER BY array_position(i.indkey, a.attnum)".format(tn)
             )
-            return [str(r[0]).lower() for r in rows if r and r[0]]
+            if not rows:
+                return None
+            return [str(r[1]).lower() for r in rows if len(r) >= 2 and r[1]]
     except Exception:  # noqa: BLE001 - thin target or mock without catalog view
         return None
     return None

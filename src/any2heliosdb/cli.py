@@ -309,6 +309,7 @@ def _run_migrate(
                                build_type_registry, connect_both, load_config)
     from .core.loader import ResumeDriftError
     from .core.orchestrator import migrate as run_migrate
+    from .errors import Any2HeliosError
     from .proxy.client import maybe_invalidate_proxy_cache
     from .sandbox.branch import sandbox_branch_session
 
@@ -567,7 +568,8 @@ def test_data(
                                 batch_size=cfg.options.batch_size,
                                 preserve_case=effective_preserve_case(cfg, tgt))
             _print_validation(res)
-            total_rows += int(res.metrics.get("rows_compared", 0) or 0)
+            rc = res.metrics.get("rows_compared", 0)
+            total_rows += int(rc) if isinstance(rc, (int, float, str)) else 0
             failed = failed or not res.passed
         console.print("compared {} table(s), {} row(s)".format(len(schema.tables), total_rows))
         raise typer.Exit(1 if failed else 0)

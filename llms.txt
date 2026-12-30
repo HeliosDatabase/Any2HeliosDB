@@ -1,9 +1,9 @@
 # Any2HeliosDB (`a2h`)
 
-> Modern, Apache-2.0, **Zero-JVM, Zero-Kafka** Python database migration toolkit (Ora2Pg successor) targeting **HeliosDB-Nano (`v5.0.1–5.3`)**, **stock PostgreSQL (`14–18`)**, and **MySQL 8** (migrate-back).
+> Modern, Apache-2.0, **Zero-JVM, Zero-Kafka** Python database migration toolkit (Ora2Pg successor) targeting **HeliosDB-Nano (`v5.0.1–5.6`)**, **stock PostgreSQL (`14–18`)**, and **MySQL 8** (migrate-back).
 
 ## Package & Entrypoints
-- Package: `any2heliosdb` (`v1.7.0`, Python >= 3.9, Apache-2.0)
+- Package: `any2heliosdb` (`v1.7.1`, Python >= 3.9, Apache-2.0)
 - CLI commands: `a2h`, `any2heliosdb`
 - Python extras:
   - core: `psycopg[binary]>=3.1`, `typer>=0.9`, `rich>=12`, `jinja2>=2.11`, `tomli-w>=1.0`
@@ -12,14 +12,14 @@
   - `[mysql-cdc]`: `PyMySQL>=1.1`, `mysql-replication>=1.0`
   - `[mssql]`: `pyodbc>=5.0`
   - `[mcp]`: `mcp>=1.0` (stdlib JSON-RPC 2.0 server also included for all Python versions)
-  - `[nano-manifest]` / `[nano-embedded]`: `heliosdb-nano-embedded>=5.0.1` (out-of-band / local wheel; excluded from `[all]`)
+  - `[nano-manifest]` / `[nano-embedded]`: `heliosdb-nano-embedded>=5.0.1` (published on PyPI as `5.6.0` for Python >= 3.10; excluded from `[all]` while Python 3.9 remains supported)
   - `[all]`: `oracle`, `mysql`, `mysql-cdc`, `mssql`, `mcp`
 
 ## Supported Source Dialects (`[source].dialect`)
-- `oracle`: Oracle 21c via `oracledb` (thin default; `thick=true` / `sysdba=true` optional), SCN-watermark and LogMiner CDC (`[cdc] mode = "logminer"`)
+- `oracle`: Oracle 21c via `oracledb` (thin default; `thick=true` / `sysdba=true` optional), SCN-watermark and LogMiner CDC (`[cdc] mode = "logminer"`, experimental)
 - `mysql`: MySQL 8 via `PyMySQL`, ROW-binlog CDC (`mysql-replication`)
 - `postgresql`: PostgreSQL 14–18 (or HeliosDB-Nano PG-wire) via `psycopg`, logical decoding (`test_decoding`) CDC
-- `mssql`: SQL Server 2022 via `pyodbc`, native CDC capture (`mssql_cdc`)
+- `mssql`: SQL Server 2022 via `pyodbc`, native CDC capture (`mssql_cdc`, experimental)
 - `sqlite`: SQLite 3 via Python stdlib `sqlite3` (zero extra dependencies), snapshot-diff CDC (`sqlite_diff`)
 
 ## Runnable Target Drivers (`[target].driver`)

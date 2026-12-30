@@ -28,7 +28,7 @@ Forward-looking plans for Any2HeliosDB. Shipped work lives in the top-level
   hand-written deterministic PL/SQL→PL/pgSQL transpiler is treated as **obsolete in
   the AI era**.)
 
-> Current release: **v1.7.0** — Oracle / MySQL / SQL Server / PostgreSQL / SQLite → HeliosDB-Nano (`v5.0.1–5.3`),
+> Current release: **v1.7.1** — Oracle / MySQL / SQL Server / PostgreSQL / SQLite → HeliosDB-Nano (`v5.0.1–5.6`),
 > HeliosProxy (`v3.3.2`), embedded `.nano`, stock PostgreSQL (`14–18`), and MySQL 8 (migrate-back); includes
 > MCP `2026-07-28` (`server/discover`, `smithery.yaml`), Ora2Pg proof kit, zero-rewrite PG/MySQL routine replay,
 > `test-functional` CoW verification, mview ordering + partition review DDL, `demo`, `diff`, `clone`,

@@ -19,6 +19,9 @@ from __future__ import annotations
 import datetime as _dt
 from typing import Any, Iterable, List, Optional, Sequence, Tuple
 
+from ..errors import TargetConnectionError
+from .base import CapabilityMatrix, TargetDriver, TargetDsn, detect_edition
+
 
 def _normalize_mysql_value(v: object) -> object:
     """Convert timezone-aware datetimes to UTC naive for MySQL storage (A2H-X18)."""
@@ -29,9 +32,6 @@ def _normalize_mysql_value(v: object) -> object:
 
 def _normalize_mysql_row(row: Sequence[object]) -> Tuple[object, ...]:
     return tuple(_normalize_mysql_value(v) for v in row)
-
-from ..errors import TargetConnectionError
-from .base import CapabilityMatrix, TargetDriver, TargetDsn, detect_edition
 
 
 def mysql_ident(name: str) -> str:

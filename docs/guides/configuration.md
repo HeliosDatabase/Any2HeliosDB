@@ -81,10 +81,8 @@ directory), which dogfoods the engine on a2h's own state. Install the backend wi
 the extra:
 
 ```bash
-pip install 'any2heliosdb[nano-manifest]'   # adds heliosdb-nano-embedded
-# NOTE: heliosdb-nano-embedded is not yet on PyPI — this extra needs the wheel
-# installed out-of-band / from a private index first. It is deliberately NOT
-# part of [all], so [all] installs cleanly from PyPI.
+pip install 'any2heliosdb[nano-manifest]'   # adds heliosdb-nano-embedded (PyPI 5.6.0, Python >= 3.10)
+# Excluded from [all] only while Python 3.9 remains supported.
 ```
 
 Both backends are functionally identical — same resume, status, and live monitor.
@@ -231,7 +229,7 @@ driver = "psycopg"         # default, validated (HeliosDB-Nano v5.0.1-5.3 / Stoc
 | | `psycopg` | `nano_embedded` | `mysql` | `native` |
 |---|---|---|---|---|
 | Wire protocol | PostgreSQL | In-process FFI (`heliosdb-nano-embedded >= 5.0.1`) | MySQL (`PyMySQL`) | Oracle TNS (`oracledb`) |
-| Target | HeliosDB-Nano `v5.0.1–5.3` / stock PostgreSQL 14–18 | Local `.nano` RocksDB directory (`dbname`) | A MySQL 8 server | Experimental Oracle-wire listener |
+| Target | HeliosDB-Nano `v5.0.1–5.6` / stock PostgreSQL 14–18 | Local `.nano` RocksDB directory (`dbname`) | A MySQL 8 server | Experimental Oracle-wire listener |
 | Bulk load | Text & Binary `COPY` or INSERT | Batched `execute_many` + `flush` | `INSERT … ON DUPLICATE KEY UPDATE` — no COPY | Array INSERT — no COPY |
 | Identifiers | lowercased (unless `preserve_case`) | lowercased (unless `preserve_case`) | backtick-quoted | source (upper) case, quoted |
 | Dialect translation | **tool** translates source -> PG | **tool** translates source -> PG | **tool** translates -> MySQL | Oracle SQL passthrough |
