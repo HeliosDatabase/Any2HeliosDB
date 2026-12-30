@@ -244,7 +244,7 @@ def load_config(path: str) -> ProjectConfig:
         chunks_per_worker=int(opt.get("chunks_per_worker", 2)),
         prefer_copy=_bool_opt(opt, "prefer_copy", True, "options"),
         preserve_case=_bool_opt(opt, "preserve_case", False, "options"),
-        drop_existing=_bool_opt(opt, "drop_existing", True, "options"),
+        drop_existing=_bool_opt(opt, "drop_existing", False, "options"),
         manifest_backend=str(opt.get("manifest_backend", "sqlite")).lower(),
         native_call_timeout_ms=int(opt.get("native_call_timeout_ms", 300_000)),
         test_data_max_errors=int(opt.get("test_data_max_errors", 10)),

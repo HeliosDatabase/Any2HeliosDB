@@ -1072,7 +1072,7 @@ def build_catalog(
     migrate_props = dict(cfg_props)
     migrate_props["parallelism"] = {"type": "integer", "description": "Override parallel workers."}
     migrate_props["batch_size"] = {"type": "integer", "description": "Override fetch/insert batch size."}
-    migrate_props["drop_existing"] = {"type": "boolean", "description": "Drop target tables first."}
+    migrate_props["drop_existing"] = {"type": "boolean", "description": "Drop and recreate existing target objects first (default: false)."}
     migrate_props["sandbox_branch"] = {"type": "string", "description": "Rehearse inside an isolated HeliosDB CoW branch."}
     migrate_props["branch_ttl"] = {"type": "string", "description": "Branch lifetime (e.g. '1h')."}
     migrate_props["drop_branch"] = {"type": "boolean", "description": "Drop sandbox branch after migrate."}

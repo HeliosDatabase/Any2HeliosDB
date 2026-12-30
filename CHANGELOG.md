@@ -3,6 +3,38 @@
 All notable changes to Any2HeliosDB are documented here. This project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [1.7.1] — Unreleased
+
+### Changed (Behaviour Change)
+- **`[options] drop_existing` now defaults to `false` (was `true`).**
+  - Updated across `Options`, `load_config()`, `migrate()`, `a2h wizard`, MCP `migrate` tool docs, guides, and examples.
+  - Running `a2h migrate` against a target that already contains matching tables, views, materialized views, or routines now stops **before making any changes**, names the conflicting object(s), and instructs you to set `drop_existing = true` to recreate them or run `a2h resume` to continue an interrupted load.
+  - `a2h resume` continues to work with existing tables (`do_schema=False`), and `drop_existing = true` keeps its prior drop-and-recreate behaviour.
+
+### Fixed
+- **Data-safety & validation:**
+  - Same-database source/target guard before DDL (`PG`, `MySQL`, `SQLite`/embedded `.nano`).
+  - Always build a fresh chunk plan on schema-creating or `drop_existing = false` runs (`migrate` no longer skips loading behind stale manifest state).
+  - Strict TOML config validation (unknown sections/keys with suggestions, strict booleans, mode `0600` atomic config writes, wizard overwrite prompt).
+  - `row_security = off` on PostgreSQL source reads and safer `DROP TYPE/DOMAIN` conflict handling.
+  - Persist deferred primary keys in the manifest on Nano bulk loads, re-apply them on `resume`, fail non-zero if PK creation fails, and verify target PK presence in `a2h test`.
+  - Refuse empty/nonexistent source schemas in `migrate`, `test`, `test-count`, `test-data`, `diff`, and `cutover` unless `--allow-empty` is passed.
+  - Guard `--sandbox-branch` against `main` and existing non-rehearsal branches unless `--replace-branch` is passed.
+  - Reject SQLite rows with `NULL` primary keys during chunk planning; make PK comparison/sorting `NULL`-safe.
+  - Skip non-numeric `MIN`/`MAX` PK bounds queries on PostgreSQL (`uuid`, `bytea`, etc.) and fall back to a single chunk on non-RLS bounds errors or non-integer SQLite values.
+  - Preserve bare `numeric`/`decimal` and `character varying`/`varchar` in `parse_target_type`, accept short `table.column` `[modify_type]` keys, and fail on unmatched override keys.
+  - Enforce UTC `time_zone`, strict `sql_mode`, and aware-to-UTC timestamp normalization on the MySQL target driver.
+  - Safe `--sample` diff repair SQL, dialect-aware escaping, `bpchar`/JSON/type-map/reserved-word fixes, and Oracle precision handling.
+- **Security & CDC v1:**
+  - Hardened MCP named configurations, token handling, and role boundaries.
+  - Project-scoped replication slot ownership, quote-aware PostgreSQL logical decoding, whole-transaction SQL Server batches, Oracle LogMiner supplemental-logging checks, `trail_id` cursor tracking, and updated CDC ordering documentation.
+
+### Known Limitations
+- **Oracle LogMiner & SQL Server native CDC** remain marked **experimental** pending live-server verification.
+- Source accounts with limited privileges may hide objects via `information_schema`; run as table/schema owner with required privileges (full privilege check and `--accept-gaps` planned for `v1.7.2`).
+- Concurrent overlapping `migrate`/`resume`/`extract` runs against the same run ID or extract are not yet prevented by a per-run lock; run one instance per run ID / extract.
+- PostgreSQL `SQL_ASCII` source encoding is not yet supported (`UTF-8` and `LATIN1` are supported).
+
 ## [1.7.0] — 2026-12-23
 
 ### Added

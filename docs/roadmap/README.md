@@ -4,6 +4,7 @@ Forward-looking plans for Any2HeliosDB. Shipped work lives in the top-level
 [CHANGELOG.md](../../CHANGELOG.md); this directory holds what's *next*.
 
 - **[v1.7.1 — Data-safety, security & CDC correctness](../../CHANGELOG.md)** *(staged on `fix/v1.7.1-data-safety`)* —
+  **`drop_existing = false` by default** (refuses to overwrite existing target objects without opt-in),
   same-database source/target guard before DDL, fresh chunk plans on schema-creating or
   `drop_existing = false` runs, strict TOML section/key/boolean validation, `row_security = off`
   on source reads, avoiding `DROP TYPE/DOMAIN ... CASCADE`, safe `--sample` diff repair SQL and

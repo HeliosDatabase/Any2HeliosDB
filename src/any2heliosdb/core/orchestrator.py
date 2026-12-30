@@ -927,16 +927,17 @@ def _deploy_trigger_on_pg_target(
     return False, None
 
 
-def _find_existing_non_table_conflicts(
+def _find_existing_target_conflicts(
     target: TargetDriver,
     dialect: str,
+    tables,
     views,
     mviews,
     routines,
     tname_fn: Callable[[str], str],
 ) -> List[str]:
-    """List existing target views, materialized views, or routines that collide
-    with source objects when ``drop_existing = false`` (A2H-X12)."""
+    """List existing target tables, views, materialized views, or routines that
+    collide with source objects when ``drop_existing = false`` (A2H-X12)."""
     if not hasattr(target, "query"):
         return []
     conflicts: List[str] = []
@@ -944,29 +945,51 @@ def _find_existing_non_table_conflicts(
     def _esc(s: str) -> str:
         return s.replace("'", "''")
 
+    table_names = {tname_fn(t.name).split(".")[-1].lower(): t.name for t in tables}
     view_names = {tname_fn(v.name).split(".")[-1].lower(): v.name for v in views}
     mview_names = {tname_fn(mv.name).split(".")[-1].lower(): mv.name for mv in mviews}
     routine_names = {tname_fn(r.name).split(".")[-1].lower(): r.name for r in routines}
 
     if dialect == "postgres":
-        if view_names or mview_names:
+        if table_names or view_names or mview_names:
+            found_tables: Set[str] = set()
+            pg_class_ok = False
             try:
                 rows = target.query(
                     "SELECT c.relname, c.relkind FROM pg_catalog.pg_class c "
                     "JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
-                    "WHERE n.nspname = current_schema() AND c.relkind IN ('v', 'm')"
+                    "WHERE n.nspname = current_schema() AND c.relkind IN ('r', 'p', 'f', 'v', 'm')"
                 )
+                pg_class_ok = True
                 for row in rows or ():
                     if not row or not row[0]:
                         continue
                     rn = str(row[0]).lower()
                     rk = str(row[1] or "").lower()
-                    if rk == "v" and rn in view_names:
+                    if rk in ("r", "p", "f") and rn in table_names and rn not in found_tables:
+                        found_tables.add(rn)
+                        conflicts.append("table {}".format(table_names[rn]))
+                    elif rk == "v" and rn in view_names:
                         conflicts.append("view {}".format(view_names[rn]))
                     elif rk == "m" and rn in mview_names:
                         conflicts.append("materialized view {}".format(mview_names[rn]))
             except Exception:  # noqa: BLE001 - thin/mock target without pg_catalog
-                pass
+                pg_class_ok = False
+            if table_names and not found_tables and not pg_class_ok:
+                try:
+                    rows = target.query(
+                        "SELECT table_name FROM information_schema.tables "
+                        "WHERE table_schema = current_schema()"
+                    )
+                    for row in rows or ():
+                        if not row or not row[0]:
+                            continue
+                        rn = str(row[0]).lower()
+                        if rn in table_names and rn not in found_tables:
+                            found_tables.add(rn)
+                            conflicts.append("table {}".format(table_names[rn]))
+                except Exception:  # noqa: BLE001
+                    pass
         if routine_names:
             try:
                 rows = target.query(
@@ -985,6 +1008,16 @@ def _find_existing_non_table_conflicts(
             except Exception:  # noqa: BLE001
                 pass
     elif dialect == "mysql":
+        for low, orig in table_names.items():
+            try:
+                rows = target.query(
+                    "SELECT 1 FROM information_schema.tables "
+                    "WHERE table_schema = DATABASE() AND LOWER(table_name) = '{}'".format(_esc(low))
+                )
+                if rows:
+                    conflicts.append("table {}".format(orig))
+            except Exception:  # noqa: BLE001
+                pass
         for low, orig in view_names.items():
             try:
                 rows = target.query(
@@ -1005,6 +1038,17 @@ def _find_existing_non_table_conflicts(
                     conflicts.append("routine {}".format(orig))
             except Exception:  # noqa: BLE001
                 pass
+    elif dialect == "oracle" and table_names:
+        try:
+            rows = target.query("SELECT table_name FROM user_tables")
+            for row in rows or ():
+                if not row or not row[0]:
+                    continue
+                rn = str(row[0]).lower()
+                if rn in table_names:
+                    conflicts.append("table {}".format(table_names[rn]))
+        except Exception:  # noqa: BLE001
+            pass
     return sorted(conflicts)
 
 
@@ -1030,7 +1074,7 @@ def migrate(
     target: TargetDriver,
     schema: Optional[str] = None,
     registry: Optional[TypeRegistry] = None,
-    drop_existing: bool = True,
+    drop_existing: bool = False,
     preserve_case: bool = False,
     batch_size: int = 1000,
     prefer_copy: bool = True,
@@ -1212,19 +1256,20 @@ def migrate(
                     except Exception:  # noqa: BLE001
                         break
         else:
-            conflicts = _find_existing_non_table_conflicts(
+            conflicts = _find_existing_target_conflicts(
                 target,
                 dialect,
+                src.tables,
                 src.views,
                 src_mviews if (not is_oracle and not is_mysql and getattr(caps, "materialized_views", False)) else (),
                 src_routines if (not is_oracle and not is_mysql) else (),
                 tname,
             )
             if conflicts:
-                raise RuntimeError(
-                    "refusing to overwrite existing target object(s) with drop_existing=false: {}".format(
-                        ", ".join(conflicts)
-                    )
+                raise Any2HeliosError(
+                    "refusing to overwrite existing target object(s) while [options] drop_existing = false: {}. "
+                    "Set drop_existing = true to drop and recreate them, or run `a2h resume` to continue an interrupted load."
+                    .format(", ".join(conflicts))
                 )
 
         if use_tx_ddl:

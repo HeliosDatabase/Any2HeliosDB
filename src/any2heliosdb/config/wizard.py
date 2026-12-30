@@ -157,7 +157,7 @@ def run_wizard(config_path: str = "config.toml") -> None:
     output_dir = Prompt.ask("output_dir", default="./migration_output")
     drop_existing = Confirm.ask(
         "Drop existing target tables before migrate (options.drop_existing)?",
-        default=True,
+        default=False,
     )
     cfg = ProjectConfig(
         source=src_cfg,

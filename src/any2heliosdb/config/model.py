@@ -100,7 +100,7 @@ class Options:
     chunks_per_worker: int = 2
     prefer_copy: bool = True
     preserve_case: bool = False
-    drop_existing: bool = True
+    drop_existing: bool = False
     # Native (Oracle-wire) target only: the per-round-trip ``call_timeout`` (ms)
     # set on the oracledb connection — a generous safety net so a bulk array-INSERT
     # never blocks forever on a stalled HeliosDB TTC response. Unused by the

@@ -258,7 +258,7 @@ prefer_copy = true                   # use COPY when the target supports it
 copy_format = "auto"                 # auto (binary when OID-safe) | binary | text
 bulk_load_gucs = true                # Nano: SET bulk_load_mode + fk_validation during bulk load
 preserve_case = false                # false = lowercase identifiers (recommended)
-drop_existing = true                 # DROP target tables before re-creating
+drop_existing = false                # set true to DROP and recreate existing target objects
 
 # Optional Ora2Pg-style overrides:
 [data_type]                          # source-type-name -> target-type (global)

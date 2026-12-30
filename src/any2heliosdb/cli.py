@@ -342,7 +342,7 @@ def _run_migrate(
                     allow_empty=bool(allow_empty),
                     on_before_drop=_print_drop_plan,
                 )
-            except ResumeDriftError as e:
+            except (ResumeDriftError, Any2HeliosError) as e:
                 _fail(str(e))
             if stats.total_rows_skipped:
                 console.print(

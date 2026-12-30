@@ -133,7 +133,7 @@ def _first_idx(target, needle):
 def test_sequential_migrate_emits_ddl_load_fk_view_in_order():
     src = FakeSource(_schema(), {"dept": [(1, "eng"), (2, "ops")], "emp": [(10, 1)]})
     tgt = FakeTarget(_caps())
-    stats = migrate(src, tgt, schema="hr", batch_size=250)
+    stats = migrate(src, tgt, schema="hr", batch_size=250, drop_existing=True)
 
     assert tgt.probe_called is False          # edition already known -> no probe
     assert stats.tables == 2
@@ -290,7 +290,7 @@ def test_resumable_path_clean_load_has_zero_failed_chunks(monkeypatch):
     stats = migrate(src, tgt, schema="hr", cfg=object(),
                     manifest_path="/tmp/m.db", run_id="r")
     assert stats.failed_chunks == 0
-    assert captured["kw"]["fresh"] is True            # default drop_existing=True
+    assert captured["kw"]["fresh"] is True            # do_schema=True always plans fresh (A2H-X02)
 
 
 def test_resumable_path_threads_non_default_preserve_case_and_use_copy(monkeypatch):

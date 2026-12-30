@@ -314,7 +314,7 @@ def test_61_free_form_sections_allowed(tmp_path):
         encoding="utf-8",
     )
     cfg = load_config(str(p))
-    assert cfg.options.drop_existing is True  # default unchanged
+    assert cfg.options.drop_existing is False  # default since v1.7.1
     assert cfg.data_type["MY_CUSTOM"] == "TEXT"
     assert cfg.mask["users.email"] == "email"
 

@@ -14,7 +14,8 @@ from typing import List, Tuple
 import pytest
 
 from any2heliosdb.chunking.pk_range import compute_chunks
-from any2heliosdb.config.model import ProjectConfig, TargetConfig
+from any2heliosdb.config.model import Options, ProjectConfig, TargetConfig
+from any2heliosdb.config.store import load_config
 from any2heliosdb.constants import Edition, SourceDialect, TargetDriverKind
 from any2heliosdb.core.catalog_model import (
     Column,
@@ -29,7 +30,7 @@ from any2heliosdb.core.catalog_model import (
 )
 from any2heliosdb.core.manifest import Manifest
 from any2heliosdb.core.orchestrator import migrate
-from any2heliosdb.errors import ConfigError
+from any2heliosdb.errors import Any2HeliosError, ConfigError
 from any2heliosdb.proxy.cutover import _check_parity
 from any2heliosdb.sandbox.branch import sandbox_branch_session
 from any2heliosdb.sources.base import SourceDsn
@@ -84,6 +85,7 @@ class _FakeTarget:
     ) -> None:
         self.capabilities = caps or CapabilityMatrix(edition=Edition.POSTGRESQL, copy_from_stdin=False)
         self.executed: List[str] = []
+        self.inserted: List[Tuple[str, int]] = []
         self._query_fn = query_fn
         self._fail_pk = fail_pk
 
@@ -101,7 +103,9 @@ class _FakeTarget:
         return []
 
     def insert_rows(self, target_table: str, columns, rows) -> int:
-        return len(list(rows))
+        mat = list(rows)
+        self.inserted.append((target_table, len(mat)))
+        return len(mat)
 
     def copy_rows(self, target_table: str, columns, rows) -> int:
         return len(list(rows))
@@ -239,9 +243,71 @@ def test_x12_drop_existing_false_refuses_non_table_conflicts():
         return []
 
     tgt = _FakeTarget(query_fn=_query)
-    with pytest.raises(RuntimeError, match="drop_existing=false"):
+    with pytest.raises(Any2HeliosError, match="drop_existing"):
         migrate(_FakeSource(schema), tgt, drop_existing=False)
-    assert not any("DROP VIEW" in s for s in tgt.executed)
+    assert tgt.executed == []
+    assert tgt.inserted == []
+
+
+def test_drop_existing_defaults_to_false_across_config_store_and_orchestrator(tmp_path):
+    assert Options().drop_existing is False
+    cfg_file = tmp_path / "minimal.toml"
+    cfg_file.write_text("[source]\ndialect = 'postgresql'\n", encoding="utf-8")
+    assert load_config(str(cfg_file)).options.drop_existing is False
+
+    schema = Schema(name="public", tables=[_simple_table("items")])
+    tgt = _FakeTarget()
+    stats = migrate(_FakeSource(schema, [(1, "a")]), tgt)
+    assert stats.tables == 1
+    assert not any("DROP TABLE" in s for s in tgt.executed)
+
+
+def test_drop_existing_false_stops_on_existing_tables_touches_nothing():
+    schema = Schema(name="public", tables=[_simple_table("items")])
+
+    def _query(sql: str):
+        if "pg_class" in sql:
+            return [("items", "r")]
+        return []
+
+    tgt = _FakeTarget(query_fn=_query)
+    with pytest.raises(Any2HeliosError, match=r"drop_existing") as ei:
+        migrate(_FakeSource(schema, [(1, "a")]), tgt)
+    assert "items" in str(ei.value)
+    assert tgt.executed == []
+    assert tgt.inserted == []
+
+
+def test_drop_existing_false_resume_still_works_with_existing_tables():
+    schema = Schema(name="public", tables=[_simple_table("items")])
+
+    def _query(sql: str):
+        if "pg_class" in sql:
+            return [("items", "r")]
+        return []
+
+    tgt = _FakeTarget(query_fn=_query)
+    stats = migrate(_FakeSource(schema, [(1, "a")]), tgt, drop_existing=False, do_schema=False)
+    assert stats.tables == 1
+    assert stats.rows == {"items": 1}
+    assert tgt.inserted == [("items", 1)]
+    assert not any("DROP TABLE" in s for s in tgt.executed)
+
+
+def test_drop_existing_true_drops_and_recreates_as_before():
+    schema = Schema(name="public", tables=[_simple_table("items")])
+
+    def _query(sql: str):
+        if "pg_class" in sql:
+            return [("items", "r")]
+        return []
+
+    tgt = _FakeTarget(query_fn=_query)
+    stats = migrate(_FakeSource(schema, [(1, "a")]), tgt, drop_existing=True)
+    assert stats.tables == 1
+    assert any("DROP TABLE IF EXISTS items CASCADE" in s for s in tgt.executed)
+    assert any("CREATE TABLE items" in s for s in tgt.executed)
+    assert tgt.inserted == [("items", 1)]
 
 
 # --- X21: SQLite NULL PK count + NULL-safe _pk_sort_key -----------------------

@@ -114,7 +114,7 @@ batch_size = 1000
 parallelism = 4
 prefer_copy = true
 preserve_case = false
-drop_existing = true
+drop_existing = false  # set true to drop and recreate existing target objects
 ```
 
 **2. Assess** (read-only; target untouched):
