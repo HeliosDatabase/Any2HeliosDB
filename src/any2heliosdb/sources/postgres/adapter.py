@@ -17,11 +17,12 @@ tables don't materialize client-side.
 """
 from __future__ import annotations
 
+import logging
 import math
 import re
 from typing import Any, Dict, Iterator, List, Optional, Sequence, Set, Tuple
 
-from ...constants import SourceDialect
+from ...constants import Edition, SourceDialect
 from ...core.identifiers import quote_ident as _shared_quote_ident, render_ident as _ident
 from ...core.catalog_model import (
     Column,
@@ -44,9 +45,11 @@ from ...core.catalog_model import (
     View,
 )
 from ...errors import IntrospectionError, SourceConnectionError
+from ...target.base import detect_edition, is_nano_internal_table
 from ...typemap.defaults import map_postgresql_type
 from ..base import SourceAdapter, SourceDsn
 
+_LOG = logging.getLogger("any2heliosdb.sources.postgres")
 _SYS_SCHEMAS = frozenset({"pg_catalog", "information_schema", "pg_toast"})
 def quote_ident(name: str) -> str:
     """Quote an identifier only when necessary, via the shared reserved-aware
@@ -130,6 +133,7 @@ class PostgresAdapter(SourceAdapter):
     def __init__(self, dsn: SourceDsn) -> None:
         super().__init__(dsn)
         self._conn: Any = None
+        self.last_excluded_internal_tables: List[str] = []
 
     # --- lifecycle -------------------------------------------------------
     def connect(self) -> None:
@@ -285,18 +289,33 @@ class PostgresAdapter(SourceAdapter):
             return str(row[0])
         return "public"
 
+    def is_nano_source(self) -> bool:
+        """Return True when the connected PG-wire source identifies as HeliosDB-Nano."""
+        try:
+            return detect_edition(self.server_version()) is Edition.NANO
+        except Exception:  # noqa: BLE001
+            return False
+
     def list_schemas(self) -> List[str]:
         rows = self._try_qall(
             "SELECT schema_name FROM information_schema.schemata ORDER BY schema_name")
         if not rows:
             rows = self._try_qall(
                 "SELECT nspname FROM pg_catalog.pg_namespace ORDER BY nspname")
-        out = [r[0] for r in rows if r[0] not in _SYS_SCHEMAS and not str(r[0]).startswith("pg_")]
+        nano_src = self.is_nano_source()
+        out = [
+            r[0] for r in rows
+            if r[0] not in _SYS_SCHEMAS
+            and not str(r[0]).startswith("pg_")
+            and not (nano_src and str(r[0]).lower() == "hdb_app")
+        ]
         return out or [self.default_schema()]
 
     # --- introspection ---------------------------------------------------
     def introspect_schema(self, schema: Optional[str] = None) -> Schema:
         ns = schema or self.default_schema()
+        nano_src = self.is_nano_source()
+        excluded_internal: List[str] = []
         try:
             # Strategy 1 — information_schema.tables (PostgreSQL, HeliosDB-Full).
             names = [r[0] for r in self._try_qall(
@@ -346,6 +365,16 @@ class PostgresAdapter(SourceAdapter):
                     "WHERE n.nspname=%s AND c.relispartition", ns)}
                 if parts:
                     names = [n for n in names if n not in parts]
+            if nano_src and names:
+                kept_names: List[str] = []
+                for n in names:
+                    if is_nano_internal_table(n, ns):
+                        label = "{}.{}".format(ns, n) if ns.lower() == "hdb_app" else str(n)
+                        if label not in excluded_internal:
+                            excluded_internal.append(label)
+                    else:
+                        kept_names.append(n)
+                names = kept_names
             if strategy == "info_schema":
                 tables = [self._table(ns, n) for n in names]
             elif strategy == "pg_catalog":
@@ -356,12 +385,37 @@ class PostgresAdapter(SourceAdapter):
             extensions = self._extensions()
             user_types = self._user_types(ns)
             mviews = self._mviews(ns)
+            if nano_src:
+                kept_views = []
+                for v in views:
+                    if is_nano_internal_table(v.name, ns):
+                        label = "{}.{}".format(ns, v.name) if ns.lower() == "hdb_app" else str(v.name)
+                        if label not in excluded_internal:
+                            excluded_internal.append(label)
+                    else:
+                        kept_views.append(v)
+                views = kept_views
+                kept_mviews = []
+                for mv in mviews:
+                    if is_nano_internal_table(mv.name, ns):
+                        label = "{}.{}".format(ns, mv.name) if ns.lower() == "hdb_app" else str(mv.name)
+                        if label not in excluded_internal:
+                            excluded_internal.append(label)
+                    else:
+                        kept_mviews.append(mv)
+                mviews = kept_mviews
             routines = self._routines(ns)
             triggers = self._triggers(ns)
             dep_edges = self._dep_edges(ns)
         except Exception as e:  # noqa: BLE001
             raise IntrospectionError(
                 "PostgreSQL introspection failed for {}: {}".format(ns, e)) from e
+        self.last_excluded_internal_tables = list(excluded_internal)
+        if excluded_internal:
+            _LOG.warning(
+                "omitted HeliosDB-Nano internal table(s): %s",
+                ", ".join(excluded_internal),
+            )
         return Schema(
             name=ns,
             tables=tables,
@@ -373,6 +427,7 @@ class PostgresAdapter(SourceAdapter):
             types=user_types,
             extensions=extensions,
             dep_edges=dep_edges,
+            excluded_internal_tables=excluded_internal,
         )
 
     def _ext_owned_relations(self, ns: str) -> Set[str]:

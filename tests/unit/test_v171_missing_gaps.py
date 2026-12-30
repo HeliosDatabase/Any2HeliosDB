@@ -419,3 +419,230 @@ def test_a2h23_deferred_pk_persisted_resumed_and_validated():
 
     has_pk_tgt = _FakeTarget(query_fn=lambda sql: [("cust", "id")])
     assert run_test(schema, has_pk_tgt).passed
+
+
+# --- Security fix: Nano internal tables excluded on source, protected on target ---
+def test_is_nano_internal_table_predicate():
+    from any2heliosdb.target.base import is_nano_internal_table
+
+    for name, sch in [
+        ("_auth_users", None),
+        ("_AUTH_REFRESH_TOKENS", "public"),
+        ("_hdb_migrations", "public"),
+        ("public._auth_users", None),
+        ('"_auth_sessions"', "public"),
+        ("hdb_app.config", None),
+        ("config", "hdb_app"),
+        ('"HDB_APP"."secrets"', None),
+        ("db.hdb_app.settings", None),
+        ("db.public._hdb_state", None),
+    ]:
+        assert is_nano_internal_table(name, sch), "expected internal: {!r} / {!r}".format(name, sch)
+
+    for name, sch in [
+        ("employees", "public"),
+        ("departments", None),
+        ("auth_users", "public"),
+        ("my_auth_users", "public"),
+        ("hdb_app_notes", "public"),
+        ("app_users", "app"),
+    ]:
+        assert not is_nano_internal_table(name, sch), "expected user table: {!r} / {!r}".format(name, sch)
+
+
+def _make_pg_adapter_with_tables(banner: str, schema_name: str, table_names: List[str]) -> PostgresAdapter:
+    adapter = PostgresAdapter.__new__(PostgresAdapter)
+    adapter.dsn = SourceDsn(host="127.0.0.1", port=5432, database="postgres", user="postgres", schema=schema_name)
+    adapter._conn = None
+    adapter.last_excluded_internal_tables = []
+    adapter.server_version = lambda: banner
+    adapter.default_schema = lambda: schema_name
+
+    def _try_qall(sql, *params):
+        low = sql.lower()
+        if "information_schema.schemata" in low:
+            return [("public",), ("hdb_app",)]
+        if "from information_schema.tables" in low:
+            return [(n,) for n in table_names]
+        if "from information_schema.columns" in low:
+            return [("id", "integer", None, 32, 0, "NO", None)]
+        if "from information_schema.table_constraints" in low:
+            return [("id",)]
+        return []
+
+    adapter._try_qall = _try_qall
+    adapter._qall = lambda sql, *params: [(1,)]
+    return adapter
+
+
+def test_nano_source_omits_internal_tables_and_stock_pg_keeps_them():
+    raw_tables = ["departments", "employees", "_auth_users", "_auth_refresh_tokens", "_hdb_meta"]
+
+    nano_src = _make_pg_adapter_with_tables(
+        "PostgreSQL 18.0 (PG Wire Protocol v3.0; HeliosDB Nano 5.6.0)", "public", raw_tables
+    )
+    assert "hdb_app" not in nano_src.list_schemas()
+    nano_schema = nano_src.introspect_schema("public")
+    assert [t.name for t in nano_schema.tables] == ["departments", "employees"]
+    assert nano_schema.excluded_internal_tables == [
+        "_auth_users",
+        "_auth_refresh_tokens",
+        "_hdb_meta",
+    ]
+    assert nano_src.last_excluded_internal_tables == nano_schema.excluded_internal_tables
+
+    hdb_app_src = _make_pg_adapter_with_tables(
+        "PostgreSQL 18.0 (PG Wire Protocol v3.0; HeliosDB Nano 5.6.0)", "hdb_app", ["settings"]
+    )
+    hdb_app_schema = hdb_app_src.introspect_schema("hdb_app")
+    assert hdb_app_schema.tables == []
+    assert hdb_app_schema.excluded_internal_tables == ["hdb_app.settings"]
+
+    pg_src = _make_pg_adapter_with_tables(
+        "PostgreSQL 16.13 on x86_64-pc-linux-musl", "public", raw_tables
+    )
+    assert "hdb_app" in pg_src.list_schemas()
+    pg_schema = pg_src.introspect_schema("public")
+    assert [t.name for t in pg_schema.tables] == raw_tables
+    assert pg_schema.excluded_internal_tables == []
+
+
+def test_nano_internal_tables_reported_across_migrate_resume_cdc_diff_and_tests(monkeypatch):
+    from typer.testing import CliRunner
+
+    from any2heliosdb import cli as a2h_cli
+    from any2heliosdb.cdc.engine import run_extract, run_replicat
+    from any2heliosdb.config.model import SourceConfig
+    from any2heliosdb.validate.diff import render_diff_markdown, render_diff_text, run_diff
+
+    omitted = ["_auth_users", "_auth_refresh_tokens", "_hdb_meta"]
+    schema = Schema(
+        name="public",
+        tables=[_simple_table("departments"), _simple_table("employees")],
+        excluded_internal_tables=list(omitted),
+    )
+
+    class _Src(_FakeSource):
+        def __init__(self):
+            super().__init__(schema, [(1, "a")])
+            self.dsn = SourceDsn(host="127.0.0.1", port=5432, database="postgres", user="postgres", schema="public")
+            self.last_excluded_internal_tables = list(omitted)
+
+        def connect(self):
+            pass
+
+    class _Tgt(_FakeTarget):
+        def __init__(self, caps=None):
+            super().__init__(caps=caps, query_fn=lambda sql: [("departments", "id")] if "departments" in sql else [("employees", "id")])
+
+        def connect(self):
+            pass
+
+        def begin(self):
+            pass
+
+        def commit(self):
+            pass
+
+        def rollback(self):
+            pass
+
+        def ping(self):
+            pass
+
+        def upsert(self, target_table, key_cols, columns, rows):
+            return len(list(rows))
+
+        def update_columns(self, target_table, key_cols, set_cols, rows):
+            return len(list(rows))
+
+        def delete_keys(self, target_table, key_cols, keys):
+            return len(list(keys))
+
+    # migrate & resume stats carry excluded_internal_tables
+    st_mig = migrate(_Src(), _Tgt(), schema="public", drop_existing=False)
+    assert st_mig.tables == 2
+    assert st_mig.excluded_internal_tables == omitted
+    st_res = migrate(_Src(), _Tgt(), schema="public", drop_existing=False, do_schema=False)
+    assert st_res.excluded_internal_tables == omitted
+
+    # run_test carries excluded_internal_tables in metrics
+    tres = run_test(schema, _Tgt())
+    assert tres.passed
+    assert tres.metrics["excluded_internal_tables"] == omitted
+
+    # run_diff carries and renders excluded_internal_tables
+    cfg = ProjectConfig(
+        source=SourceConfig(dialect=SourceDialect.SQLITE, database=":memory:", schema="public"),
+        target=TargetConfig(driver=TargetDriverKind.PSYCOPG, host="127.0.0.1", port=15432, dbname="postgres"),
+    )
+    with tempfile.TemporaryDirectory() as td:
+        cfg.options.output_dir = td
+        monkeypatch.setattr("any2heliosdb.config.store.build_source_adapter", lambda c: _Src())
+        monkeypatch.setattr("any2heliosdb.config.store.build_target_driver", lambda c: _Tgt())
+        monkeypatch.setattr("any2heliosdb.config.store.connect_both", lambda s, t: None)
+        monkeypatch.setattr("any2heliosdb.config.store.load_config", lambda p: cfg)
+        monkeypatch.setattr("any2heliosdb.validate.diff._diff_one_table", lambda *a, **kw: (
+            __import__("any2heliosdb.validate.diff", fromlist=["TableDiff"]).TableDiff(
+                table=a[2].fqn, target_table=a[2].name, source_count=1, target_count=1, rows_compared=1, passed=True
+            ), [], []
+        ))
+        drep = run_diff(cfg)
+        assert drep.excluded_internal_tables == omitted
+        assert "_auth_users" in render_diff_text(drep)
+        assert "`_auth_refresh_tokens`" in render_diff_markdown(drep)
+
+        # CDC extract & replicat return excluded_internal_tables
+        ext_res = run_extract(cfg, "nano_cdc")
+        assert ext_res["excluded_internal_tables"] == omitted
+        rep_res = run_replicat(cfg, "nano_cdc", reconcile_deletes=False)
+        assert rep_res["excluded_internal_tables"] == omitted
+
+        # CLI commands print omitted Nano internal tables
+        runner = CliRunner()
+        cfg_file = os.path.join(td, "c.toml")
+        with open(cfg_file, "w") as f:
+            f.write("[source]\ndialect = \"sqlite\"\ndatabase = \":memory:\"\n")
+
+        monkeypatch.setattr("any2heliosdb.validate.counts.run_test_count", lambda *a, **kw: tres)
+        monkeypatch.setattr("any2heliosdb.validate.data.run_test_data", lambda *a, **kw: tres)
+        monkeypatch.setattr("any2heliosdb.core.orchestrator.migrate", lambda *a, **kw: st_mig)
+
+        for args in (
+            ["migrate", "-c", cfg_file],
+            ["load", "-c", cfg_file],
+            ["test", "-c", cfg_file],
+            ["test-count", "-c", cfg_file],
+            ["extract", "nano_cli", "-c", cfg_file],
+            ["replicat", "nano_cli", "-c", cfg_file, "--no-deletes"],
+        ):
+            r = runner.invoke(a2h_cli.app, args)
+            assert r.exit_code == 0, "args={} failed: {}".format(args, r.output)
+            assert "omitted HeliosDB-Nano internal table(s)" in r.output, "args={} missing notice: {}".format(args, r.output)
+            assert "_auth_users" in r.output
+
+        # resume prints omitted tables too
+        mpath, _rid = a2h_cli._run_context(cfg)
+        open(mpath, "w").close()
+        r_res = runner.invoke(a2h_cli.app, ["resume", "-c", cfg_file])
+        assert r_res.exit_code == 0, r_res.output
+        assert "_auth_users" in r_res.output
+
+
+def test_drop_existing_never_drops_nano_internal_tables_on_nano_target():
+    schema_with_auth = Schema(
+        name="public",
+        tables=[_simple_table("_auth_users"), _simple_table("_hdb_meta"), _simple_table("items")],
+    )
+    nano_caps = CapabilityMatrix(edition=Edition.NANO, copy_from_stdin=False)
+    nano_tgt = _FakeTarget(caps=nano_caps)
+    with pytest.raises(Any2HeliosError, match="refusing to drop or overwrite HeliosDB-Nano internal table"):
+        migrate(_FakeSource(schema_with_auth, [(1, "a")]), nano_tgt, drop_existing=True)
+    assert not any("DROP TABLE" in s.upper() for s in nano_tgt.executed)
+
+    # Stock PostgreSQL target still allows dropping and copying _auth_users / _hdb_meta.
+    pg_tgt = _FakeTarget(caps=CapabilityMatrix(edition=Edition.POSTGRES, copy_from_stdin=False))
+    stats = migrate(_FakeSource(schema_with_auth, [(1, "a")]), pg_tgt, drop_existing=True)
+    assert stats.tables == 3
+    assert any("_auth_users" in s and "DROP TABLE" in s.upper() for s in pg_tgt.executed)
+

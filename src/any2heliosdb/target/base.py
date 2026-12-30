@@ -125,6 +125,36 @@ class CapabilityMatrix:
         return d
 
 
+_NANO_INTERNAL_PREFIXES = ("_auth_", "_hdb_", "hdb_app.")
+
+
+def is_nano_internal_table(name: str, schema: Optional[str] = None) -> bool:
+    """Return True if *name* (optionally in *schema*) is a HeliosDB-Nano internal table.
+
+    Matches Nano's private/internal table list (``_auth_*``, ``_hdb_*``, and the
+    ``hdb_app`` schema / ``hdb_app.*``), case-insensitively across quoted or
+    qualified identifiers.
+    """
+    raw = (name or "").replace('"', "").strip().lower()
+    sch = (schema or "").replace('"', "").strip().lower()
+    if sch == "hdb_app":
+        return True
+    parts = [p.strip() for p in raw.split(".") if p.strip()]
+    bare = parts[-1] if parts else raw
+    parsed_schema = parts[-2] if len(parts) >= 2 else ""
+    if parsed_schema == "hdb_app":
+        return True
+    normalized = (
+        "{}.{}".format(parsed_schema, bare)
+        if parsed_schema and parsed_schema != "public"
+        else bare
+    )
+    for candidate in (raw, normalized, bare):
+        if any(candidate.startswith(prefix) for prefix in _NANO_INTERNAL_PREFIXES):
+            return True
+    return False
+
+
 def detect_edition(banner: str) -> Edition:
     """Classify a PostgreSQL-wire version banner into a target edition.
 

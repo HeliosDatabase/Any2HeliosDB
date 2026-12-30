@@ -59,7 +59,12 @@ The practical consequences:
 | Bulk load | ✅ Text & Binary `COPY` + `bulk_load_mode` (`SstFileWriter` on `5.3`) | ✅ Batched `execute_many` + `flush` | ✅ Text & Binary `COPY` |
 | Parallel + resumable load | ✅ (`>= 3.60.7`) | ✅ (serialized shared writer) | ✅ |
 | Validation (`test` / `test-count` / `test-data` / `test-functional`) | ✅ | ✅ | ✅ |
-| CDC apply (`replicat`) | ✅ (batched upsert, `>= 3.58.5`) | ✅ | ✅ (batched upsert) |
+| CDC apply (`replicat`) | ✅ MySQL binlog / SQLite diff (`>= 3.58.5`); Oracle SCN apply not supported¹ | ✅ | ✅ (batched upsert) |
+
+¹ Oracle SCN-watermark CDC apply to HeliosDB-Nano is not supported and is
+skipped by design in `tests/integration/test_oracle_to_helios.py:203`; use
+stock PostgreSQL 14–18 as target for Oracle SCN CDC, or `a2h migrate` +
+`a2h resume` for Oracle → Nano.
 
 
 ## Coordination Contracts: Oracle TNS (`HeliosDB-Full`) & Concurrent Transactions (`HeliosDB-Lite`)

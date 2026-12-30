@@ -12,7 +12,7 @@ import hashlib
 import importlib.util
 import json
 import os
-from typing import List, NoReturn, Optional, cast
+from typing import List, NoReturn, Optional, Sequence, cast
 
 import typer
 from rich.console import Console
@@ -86,6 +86,15 @@ def _print_validation(res) -> None:
         console.print("  [{}] {}: {}".format(e.severity.value, e.table, e.message))
     if res.metrics:
         console.print("  metrics: {}".format(res.metrics))
+
+
+def _print_excluded_internal(excluded: Sequence[str]) -> None:
+    if excluded:
+        console.print(
+            "  [yellow]omitted HeliosDB-Nano internal table(s):[/yellow] {}".format(
+                ", ".join(str(x) for x in excluded)
+            )
+        )
 
 
 # --- environment / config ----------------------------------------------------
@@ -381,6 +390,7 @@ def _run_migrate(
                     console.print("  {} -> {} (loaded={}, skipped={})".format(tbl, n, loaded_n, skipped_n))
                 else:
                     console.print("  {} -> {}".format(tbl, n))
+            _print_excluded_internal(getattr(stats, "excluded_internal_tables", ()) or ())
             for w in stats.warnings:
                 console.print("  [yellow]warn:[/yellow] {}".format(w))
             if stats.failed_chunks:
@@ -505,6 +515,7 @@ def test_(
                 cfg.source.schema or schema.name))
         res = run_test(schema, tgt, effective_preserve_case(cfg, tgt))
         _print_validation(res)
+        _print_excluded_internal(getattr(schema, "excluded_internal_tables", ()) or ())
         console.print("compared {} table(s)".format(len(schema.tables)))
         raise typer.Exit(0 if res.passed else 1)
     finally:
@@ -533,6 +544,7 @@ def test_count(
                 cfg.source.schema or schema.name))
         res = run_test_count(src, tgt, schema.tables, effective_preserve_case(cfg, tgt))
         _print_validation(res)
+        _print_excluded_internal(getattr(schema, "excluded_internal_tables", ()) or ())
         console.print("compared {} table(s)".format(len(schema.tables)))
         raise typer.Exit(0 if res.passed else 1)
     finally:
@@ -571,6 +583,7 @@ def test_data(
             rc = res.metrics.get("rows_compared", 0)
             total_rows += int(rc) if isinstance(rc, (int, float, str)) else 0
             failed = failed or not res.passed
+        _print_excluded_internal(getattr(schema, "excluded_internal_tables", ()) or ())
         console.print("compared {} table(s), {} row(s)".format(len(schema.tables), total_rows))
         raise typer.Exit(1 if failed else 0)
     finally:
@@ -703,6 +716,7 @@ def diff(
         with open(output, "w") as f:
             f.write(rendered)
         console.print("wrote {}".format(output))
+        _print_excluded_internal(getattr(rep, "excluded_internal_tables", ()) or ())
     else:
         if fmt == "text":
             console.print(rendered)
@@ -933,6 +947,7 @@ def extract(name: str = typer.Argument(..., help="Extract (capture process) name
             "`a2h extract {} --refresh-tables` to snapshot + adopt it[/yellow]".format(t, name))
     for s in cast("list", r["skipped"]):
         console.print("  [yellow]skipped {} (no primary key)[/yellow]".format(s))
+    _print_excluded_internal(cast("list", r.get("excluded_internal_tables") or []))
     skipped_rels = cast("dict", r.get("skipped_relations") or {})
     for rel, cnt in sorted(skipped_rels.items()):
         console.print(
@@ -963,6 +978,7 @@ def replicat(name: str = typer.Argument(..., help="Replicat (apply process) name
         console.print(
             "  [red]dead-lettered {} poison record(s)[/red] (total parked: {}) — see "
             "dead_letter.jsonl in the trail dir".format(dl, r.get("dead_letter_total", dl)))
+    _print_excluded_internal(cast("list", r.get("excluded_internal_tables") or []))
     for w in cast("list", r["warnings"]):
         console.print("  [yellow]warn:[/yellow] {}".format(w))
 
@@ -1108,6 +1124,7 @@ def resume(config: str = CONFIG_OPT) -> None:
         else:
             console.print("[green]resumed[/green]: {} rows across {} tables".format(
                 stats.total_rows, stats.tables))
+        _print_excluded_internal(getattr(stats, "excluded_internal_tables", ()) or ())
         for w in stats.warnings:
             console.print("  [yellow]warn:[/yellow] {}".format(w))
         # Like `migrate`: a resume that still has failed chunks must exit nonzero,

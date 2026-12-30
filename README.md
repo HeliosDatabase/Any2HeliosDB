@@ -184,10 +184,14 @@ needed.
 | Bulk load | ✅ Text & Binary `COPY` + `bulk_load_mode` | ✅ Batched `execute_many` + `flush` | ✅ Text & Binary `COPY` |
 | Parallel + resumable load | ✅ (concurrent writes enabled `>= 3.60.7`) | ✅ (serialized shared writer) | ✅ |
 | Validation (`test` / `test-count` / `test-data` / `test-functional`) | ✅ | ✅ | ✅ |
-| CDC apply (`replicat`) | ✅ (batched multi-row `ON CONFLICT`, `>= 3.58.5`)¹ | ✅ | ✅ (batched multi-row `ON CONFLICT`) |
+| CDC apply (`replicat`) | ✅ MySQL binlog / SQLite diff (`>= 3.58.5`)¹ · ❌ Oracle SCN apply² | ✅ | ✅ (batched multi-row `ON CONFLICT`) |
 
 ¹ The tool gates CDC apply to **Nano `>= 3.58.5`** and refuses older builds
 with a clear error.
+² Oracle SCN-watermark CDC apply to HeliosDB-Nano is not supported and is
+skipped by design in `tests/integration/test_oracle_to_helios.py:203`; use
+stock PostgreSQL 14–18 as the target for Oracle SCN CDC, or `a2h migrate` +
+`a2h resume` for Oracle → Nano.
 
 ### Heterogeneous targets & migrate-back
 

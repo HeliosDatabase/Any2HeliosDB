@@ -26,10 +26,13 @@ All notable changes to Any2HeliosDB are documented here. This project adheres to
   - Enforce UTC `time_zone`, strict `sql_mode`, and aware-to-UTC timestamp normalization on the MySQL target driver.
   - Safe `--sample` diff repair SQL, dialect-aware escaping, `bpchar`/JSON/type-map/reserved-word fixes, and Oracle precision handling.
 - **Security & CDC v1:**
+  - **Security fix:** When the source identifies itself as **HeliosDB-Nano**, `PostgresAdapter` now excludes Nano's internal tables (`_auth_*`, `_hdb_*`, and `hdb_app.*`, including `_auth_users` password hashes and `_auth_refresh_tokens` session tokens) across `migrate`, `load`, `resume`, CDC (`extract`/`replicat`), `diff`, `test`, and `test-count`, and prints which internal tables were left out. Stock PostgreSQL sources with matching table names are copied as before. In addition, `drop_existing = true` now refuses to drop or overwrite `_auth_*`, `_hdb_*`, or `hdb_app.*` in a HeliosDB-Nano target. **Action recommended:** inspect any target database previously populated from HeliosDB-Nano by an earlier version of Any2HeliosDB and remove any copied `_auth_*`, `_hdb_*`, or `hdb_app.*` tables (and rotate exposed sessions/credentials if needed).
   - Hardened MCP named configurations, token handling, and role boundaries.
   - Project-scoped replication slot ownership, quote-aware PostgreSQL logical decoding, whole-transaction SQL Server batches, Oracle LogMiner supplemental-logging checks, `trail_id` cursor tracking, and updated CDC ordering documentation.
 
 ### Known Limitations
+- **Stock PostgreSQL edition detection (`A2H-20`):** Stock PostgreSQL's wire startup `ParameterStatus` `server_version` omits the `"PostgreSQL"` prefix (e.g. `"18.4 ..."`), so `detect_edition()` currently reports `"unknown"` and safely serializes chunk writes.
+- **Oracle SCN-watermark CDC apply to HeliosDB-Nano** is not supported (skipped by design in `tests/integration/test_oracle_to_helios.py:203`); use stock PostgreSQL 14–18 as target for Oracle SCN CDC, or `a2h migrate` + `a2h resume` for Oracle → Nano.
 - **Oracle LogMiner & SQL Server native CDC** remain marked **experimental** pending live-server verification.
 - Source accounts with limited privileges may hide objects via `information_schema`; run as table/schema owner with required privileges (full privilege check and `--accept-gaps` planned for `v1.7.2`).
 - Concurrent overlapping `migrate`/`resume`/`extract` runs against the same run ID or extract are not yet prevented by a per-run lock; run one instance per run ID / extract.

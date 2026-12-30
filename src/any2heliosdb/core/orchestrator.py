@@ -44,7 +44,7 @@ from ..plsql.mysql_psm import (
 from ..plsql.rewrite import rewrite_sql
 from ..sandbox.ephemeral import split_sql_statements
 from ..sources.base import SourceAdapter
-from ..target.base import TargetDriver
+from ..target.base import TargetDriver, is_nano_internal_table
 from ..target.mysql_driver import mysql_ident
 from ..target.psycopg_driver import quote_table
 from ..typemap.registry import TypeRegistry
@@ -712,6 +712,7 @@ class MigrateStats:
     triggers_deferred: int = 0
     deferred_routines: List[Routine] = field(default_factory=list)
     deferred_triggers: List[Trigger] = field(default_factory=list)
+    excluded_internal_tables: List[str] = field(default_factory=list)
 
     @property
     def total_rows(self) -> int:
@@ -1092,10 +1093,19 @@ def migrate(
     assert_distinct_source_and_target(source, target, source_schema=schema)
     stats = MigrateStats()
     src = source.introspect_schema(schema)
+    stats.excluded_internal_tables = list(getattr(src, "excluded_internal_tables", ()) or ())
     if not src.tables and not allow_empty:
+        omitted_note = (
+            " (omitted HeliosDB-Nano internal table(s): {})".format(
+                ", ".join(stats.excluded_internal_tables)
+            )
+            if stats.excluded_internal_tables
+            else ""
+        )
         raise ValueError(
-            "source schema {!r} contains 0 tables (pass --allow-empty to permit)".format(
-                schema or getattr(src, "name", "")
+            "source schema {!r} contains 0 tables{} (pass --allow-empty to permit)".format(
+                schema or getattr(src, "name", ""),
+                omitted_note,
             )
         )
     if registry is not None and hasattr(registry, "unmatched_modify_type_keys"):
@@ -1159,6 +1169,20 @@ def migrate(
 
     def tname(name: str) -> str:
         return name if keep_source_case else name.lower()
+
+    if caps.edition is Edition.NANO and do_schema:
+        tgt_schema = getattr(getattr(target, "dsn", None), "schema", None)
+        protected = [
+            t.name for t in src.tables
+            if is_nano_internal_table(tname(t.name))
+            or is_nano_internal_table(tname(t.name), tgt_schema)
+        ]
+        if protected:
+            raise Any2HeliosError(
+                "refusing to drop or overwrite HeliosDB-Nano internal table(s) on target: {}".format(
+                    ", ".join(protected)
+                )
+            )
 
     # Per-dialect DDL emitters (closures so the per-statement loops stay readable).
     if is_oracle:
@@ -1247,6 +1271,8 @@ def migrate(
                 ),
             )
             for t in reversed(src.tables):
+                if caps.edition is Edition.NANO and is_nano_internal_table(tname(t.name)):
+                    continue
                 cascade = "" if is_mysql else " CASCADE"
                 target.execute("DROP TABLE IF EXISTS {}{}".format(qtable(tname(t.name)), cascade))
             if not is_mysql:

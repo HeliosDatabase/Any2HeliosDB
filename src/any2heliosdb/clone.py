@@ -145,6 +145,7 @@ def run_clone(
         pc = cfg.options.preserve_case or is_oracle
         reg = build_type_registry(cfg)
         stats = MigrateStats()
+        stats.excluded_internal_tables = list(getattr(schema, "excluded_internal_tables", ()) or ())
         use_copy = bool(cfg.options.prefer_copy and caps.copy_from_stdin)
         stats.load_mode = "copy" if use_copy else "insert"
 
@@ -157,6 +158,23 @@ def run_clone(
             if dialect == "mysql":
                 return ".".join(mysql_ident(p) for p in name.split("."))
             return quote_table(name)
+
+        from .errors import Any2HeliosError
+        from .target.base import is_nano_internal_table
+
+        if caps.edition is Edition.NANO:
+            tgt_schema = getattr(getattr(tgt, "dsn", None), "schema", None)
+            protected = [
+                t.name for t in schema.tables
+                if is_nano_internal_table(tname(t.name))
+                or is_nano_internal_table(tname(t.name), tgt_schema)
+            ]
+            if protected:
+                raise Any2HeliosError(
+                    "refusing to drop or overwrite HeliosDB-Nano internal table(s) on target: {}".format(
+                        ", ".join(protected)
+                    )
+                )
 
         ordered = order_tables_by_fk(schema.tables)
 
@@ -171,6 +189,8 @@ def run_clone(
 
         if cfg.options.drop_existing:
             for t in reversed(ordered):
+                if caps.edition is Edition.NANO and is_nano_internal_table(tname(t.name)):
+                    continue
                 cascade = "" if is_mysql else " CASCADE"
                 tgt.execute("DROP TABLE IF EXISTS {}{}".format(qtable(tname(t.name)), cascade))
             if not is_mysql:

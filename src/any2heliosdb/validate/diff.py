@@ -62,6 +62,7 @@ class DiffReport:
     structure_errors: List[str] = field(default_factory=list)
     tables: List[TableDiff] = field(default_factory=list)
     repair_sql: str = ""
+    excluded_internal_tables: List[str] = field(default_factory=list)
 
 
 def _json_safe(v: object) -> Any:
@@ -533,6 +534,7 @@ def run_diff(
             structure_errors=struct_errs,
             tables=table_diffs,
             repair_sql=repair_sql,
+            excluded_internal_tables=list(getattr(schema, "excluded_internal_tables", ()) or ()),
         )
     finally:
         src.close()
@@ -564,6 +566,12 @@ def render_diff_text(report: DiffReport) -> str:
             lines.append("      note: {}".format(t.note))
     if any(t.truncated for t in report.tables):
         lines.append("  [warning] one or more tables were truncated by --max-errors")
+    if report.excluded_internal_tables:
+        lines.append(
+            "  [note] omitted HeliosDB-Nano internal table(s): {}".format(
+                ", ".join(report.excluded_internal_tables)
+            )
+        )
     return "\n".join(lines)
 
 
@@ -602,6 +610,13 @@ def render_diff_markdown(report: DiffReport) -> str:
         lines.append("### Structure Errors")
         for err in report.structure_errors:
             lines.append("- {}".format(err))
+    if report.excluded_internal_tables:
+        lines.append("")
+        lines.append(
+            "> Omitted HeliosDB-Nano internal table(s): {}".format(
+                ", ".join("`{}`".format(t) for t in report.excluded_internal_tables)
+            )
+        )
     return "\n".join(lines) + "\n"
 
 

@@ -37,11 +37,17 @@ def _conn_str(database: str) -> str:
 
 def build() -> None:
     # Create the database on the master connection (CREATE DATABASE can't run in
-    # a multi-statement batch / user txn).
+    # a multi-statement batch / user txn). Set autocommit explicitly and clear any
+    # pooled implicit transaction state before issuing standalone CREATE DATABASE.
     master = pyodbc.connect(_conn_str("master"), autocommit=True)
+    master.autocommit = True
     mcur = master.cursor()
-    mcur.execute(
-        "IF DB_ID(N'{0}') IS NULL CREATE DATABASE [{0}]".format(DB))
+    mcur.execute("SET IMPLICIT_TRANSACTIONS OFF")
+    mcur.execute("IF @@TRANCOUNT > 0 COMMIT TRANSACTION")
+    mcur.execute("SELECT DB_ID(N'{}')".format(DB))
+    row = mcur.fetchone()
+    if row is None or row[0] is None:
+        mcur.execute("CREATE DATABASE [{}]".format(DB))
     mcur.close()
     master.close()
 

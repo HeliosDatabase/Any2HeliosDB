@@ -364,6 +364,7 @@ def run_extract(
         raise
     try:
         schema_ir = adapter.introspect_schema(cfg.source.schema)
+        excluded_internal = list(getattr(schema_ir, "excluded_internal_tables", ()) or ())
         schema_name = cfg.source.schema or schema_ir.name
         current_names = [t.name for t in schema_ir.tables]
         # Fail closed on comma-bearing table names AT CYCLE START — before any
@@ -450,7 +451,8 @@ def run_extract(
             write_pos_atomic(posf, new_pos)
             return {"captured": captured, "watermark": new_pos,
                     "since": since or "(current)", "skipped": snap_skipped, "mode": "binlog",
-                    "new_tables": new_tables, "snapshotted": snap_rows}
+                    "new_tables": new_tables, "snapshotted": snap_rows,
+                    "excluded_internal_tables": excluded_internal}
 
         if cfg.source.dialect is SourceDialect.POSTGRESQL:
             # Log-based capture via PostgreSQL logical decoding (test_decoding):
@@ -550,7 +552,8 @@ def run_extract(
             return {"captured": captured, "watermark": new_lsn or "(slot)",
                     "since": "(slot)", "skipped": skipped + snap_skipped, "mode": "logical",
                     "new_tables": new_tables, "snapshotted": snap_rows,
-                    "skipped_relations": skipped_rels}
+                    "skipped_relations": skipped_rels,
+                    "excluded_internal_tables": excluded_internal}
 
         if cfg.source.dialect is SourceDialect.SQLITE:
             from .sources.sqlite_snapshot import SqliteSnapshotSource
@@ -583,6 +586,7 @@ def run_extract(
                 "mode": "sqlite_diff",
                 "new_tables": new_tables,
                 "snapshotted": snap_rows,
+                "excluded_internal_tables": excluded_internal,
             }
 
         if cfg.source.dialect is SourceDialect.MSSQL:
@@ -634,6 +638,7 @@ def run_extract(
                 "mode": "mssql_cdc",
                 "new_tables": new_tables,
                 "snapshotted": snap_rows,
+                "excluded_internal_tables": excluded_internal,
             }
 
         resolved_mode = (mode or getattr(getattr(cfg, "cdc", None), "mode", "auto") or "auto").strip().lower()
@@ -671,6 +676,7 @@ def run_extract(
                 "mode": "logminer",
                 "new_tables": new_tables,
                 "snapshotted": snap_rows,
+                "excluded_internal_tables": excluded_internal,
             }
 
         # Default: Oracle SCN-watermark capture.
@@ -687,7 +693,8 @@ def run_extract(
         reg.set_watermark(name, new_watermark)
         return {"captured": captured, "watermark": new_watermark,
                 "since": ext.watermark, "skipped": skipped + snap_skipped, "mode": "scn",
-                "new_tables": new_tables, "snapshotted": snap_rows}
+                "new_tables": new_tables, "snapshotted": snap_rows,
+                "excluded_internal_tables": excluded_internal}
     finally:
         adapter.close()
         reg.close()
@@ -994,6 +1001,7 @@ def run_replicat(
                             ".".join(map(str, _NANO_MIN_CDC_VERSION)),
                             caps.server_version or "unknown"))
             schema_ir = adapter.introspect_schema(ext.schema)
+            excluded_internal = list(getattr(schema_ir, "excluded_internal_tables", ()) or ())
             rep = Replicat(target, schema_ir, cfg.options.preserve_case)
             trail_dir = _trail_dir(cfg, name)
             trail = Trail(trail_dir, rotate_mb=cfg.cdc.trail_rotate_mb)
@@ -1163,7 +1171,8 @@ def run_replicat(
                 maybe_invalidate_proxy_cache(cfg)
             return {"applied": applied, "deleted": deleted, "cursor": start,
                     "read": read_total, "warnings": warnings,
-                    "dead_lettered": poisoned[0], "dead_letter_total": dead.count()}
+                    "dead_lettered": poisoned[0], "dead_letter_total": dead.count(),
+                    "excluded_internal_tables": excluded_internal}
         finally:
             target.close()
             adapter.close()

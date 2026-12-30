@@ -285,7 +285,7 @@ def _stats_to_dict(stats) -> Dict[str, Any]:
     failed_pks = int(getattr(stats, "failed_pks", 0) or 0)
     rows_loaded_run = dict(getattr(stats, "rows_loaded_this_run", None) or {})
     rows_skipped = dict(getattr(stats, "rows_skipped", None) or {})
-    return {
+    out: Dict[str, Any] = {
         "ok": failed == 0 and failed_pks == 0,
         "tables": stats.tables,
         "total_rows": stats.total_rows,
@@ -307,6 +307,10 @@ def _stats_to_dict(stats) -> Dict[str, Any]:
         "triggers_applied": int(getattr(stats, "triggers_applied", 0)),
         "triggers_deferred": int(getattr(stats, "triggers_deferred", 0)),
     }
+    excluded_internal = list(getattr(stats, "excluded_internal_tables", ()) or ())
+    if excluded_internal:
+        out["excluded_internal_tables"] = excluded_internal
+    return out
 
 
 # --- handlers ----------------------------------------------------------------

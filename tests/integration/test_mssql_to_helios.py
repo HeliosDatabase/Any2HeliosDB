@@ -39,7 +39,7 @@ def _mssql_conn_str(database: str) -> str:
 
 def _mssql_ok() -> bool:
     try:
-        pyodbc.connect(_mssql_conn_str("master"), timeout=3).close()
+        pyodbc.connect(_mssql_conn_str("master"), autocommit=True, timeout=3).close()
         return True
     except Exception:
         return False

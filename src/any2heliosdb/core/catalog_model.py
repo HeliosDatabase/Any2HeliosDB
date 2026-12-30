@@ -392,6 +392,7 @@ class Schema:
     extensions: List[Extension] = field(default_factory=list)
     events: List[ScheduledEvent] = field(default_factory=list)
     dep_edges: List[Tuple[int, int]] = field(default_factory=list)
+    excluded_internal_tables: List[str] = field(default_factory=list)
 
 
 def order_tables_by_fk(tables: TypingSeq[Table]) -> List[Table]:

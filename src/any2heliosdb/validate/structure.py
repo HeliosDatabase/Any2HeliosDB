@@ -72,6 +72,9 @@ def run_test(
 ) -> ValidationResult:
     """Check every source table exists on the target with the same column count and PK."""
     result = ValidationResult(validation_type=ValidationType.TEST)
+    excluded_internal = list(getattr(source_schema, "excluded_internal_tables", ()) or ())
+    if excluded_internal:
+        result.metrics["excluded_internal_tables"] = excluded_internal
     tables_ok = 0
     for table in source_schema.tables:
         tgt_cols = _target_columns(target, table, preserve_case)
