@@ -466,7 +466,7 @@ def _make_pg_adapter_with_tables(banner: str, schema_name: str, table_names: Lis
             return [(n,) for n in table_names]
         if "from information_schema.columns" in low:
             return [("id", "integer", None, 32, 0, "NO", None)]
-        if "from information_schema.table_constraints" in low:
+        if "from information_schema.table_constraints" in low and "primary key" in low:
             return [("id",)]
         return []
 
