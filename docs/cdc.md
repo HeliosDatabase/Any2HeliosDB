@@ -8,13 +8,10 @@ v1 capture is Oracle **SCN-watermark**; log-based capture covers **MySQL binlog*
 and replicat are source-agnostic so all sources share the same durable apply spine.
 
 > **Target support.** CDC apply (`replicat`) is validated on **Stock PostgreSQL
-> (14–18)** (all capture modes, including Oracle SCN-watermark) and on
-> **HeliosDB-Nano (`>= 3.58.5`, recommended `v5.0.1+`)** for MySQL binlog and
-> SQLite diff (older Nano builds are refused cleanly). **Oracle SCN-watermark
-> CDC apply to HeliosDB-Nano is not supported** and is skipped by design in
-> `tests/integration/test_oracle_to_helios.py:203`; use stock PostgreSQL as the
-> target for Oracle SCN CDC, or `a2h migrate` + `a2h resume` for Oracle → Nano.
-> See [Target compatibility](heliosdb-compatibility.md).
+> (14–18)** and **HeliosDB-Nano (`>= 3.58.5`, recommended `v5.0.1+`)** (with
+> batched multi-row `ON CONFLICT` on `5.0.1+`; older Nano builds are refused
+> cleanly). Against any target, the resumable [migrate + resume](reference/cli.md#a2h-resume)
+> path is also available. See [Target compatibility](heliosdb-compatibility.md).
 
 ## The model
 

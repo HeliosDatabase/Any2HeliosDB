@@ -1,9 +1,8 @@
 # Oracle → HeliosDB-Nano
 
-**Status: ✅ validated** for schema + bulk `COPY` migrate + validation + resume
-via the `psycopg` driver (or in-process via `nano_embedded`), targeting
-**HeliosDB-Nano `v5.0.1–5.6`**. Oracle SCN-watermark CDC apply to Nano is not
-supported (see [CDC support](#cdc-support)).
+**Status: ✅ validated** for schema + bulk `COPY` migrate + validation + resume +
+CDC via the `psycopg` driver (or in-process via `nano_embedded`), targeting
+**HeliosDB-Nano `v5.0.1–5.6`**.
 
 ## Prerequisites
 
@@ -121,13 +120,11 @@ All columns round-trip on Nano `v5.0.1` (`NUMBER → numeric`, `VARCHAR2`, `DATE
 
 ## CDC support
 
-MySQL binlog and SQLite diff CDC apply are validated on **Nano `>= 3.58.5`**
-(using batched multi-row `INSERT ... ON CONFLICT DO UPDATE` on `v5.0.1+`; older
-Nano builds below `3.58.5` are refused at runtime with a clear error).
-**Oracle SCN-watermark CDC apply to HeliosDB-Nano is not supported** and is
-skipped by design in `tests/integration/test_oracle_to_helios.py:203`. For
-Oracle SCN CDC, target **stock PostgreSQL 14–18**; for Oracle → Nano, use
-`a2h migrate` + `a2h resume`. See [docs/cdc.md](../cdc.md).
+**Validated on Nano `>= 3.58.5` (recommended `v5.0.1+`).** The standard
+`extract`/`replicat`/`extracts` cycle applies, using batched multi-row
+`INSERT ... ON CONFLICT DO UPDATE` on `v5.0.1+`. Against an older Nano below
+`3.58.5`, a2h refuses CDC apply at runtime with a clear error. See
+[docs/cdc.md](../cdc.md).
 
 ## See also
 

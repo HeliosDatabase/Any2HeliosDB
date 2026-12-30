@@ -32,7 +32,6 @@ All notable changes to Any2HeliosDB are documented here. This project adheres to
 
 ### Known Limitations
 - **Stock PostgreSQL edition detection (`A2H-20`):** Stock PostgreSQL's wire startup `ParameterStatus` `server_version` omits the `"PostgreSQL"` prefix (e.g. `"18.4 ..."`), so `detect_edition()` currently reports `"unknown"` and safely serializes chunk writes.
-- **Oracle SCN-watermark CDC apply to HeliosDB-Nano** is not supported (skipped by design in `tests/integration/test_oracle_to_helios.py:203`); use stock PostgreSQL 14–18 as target for Oracle SCN CDC, or `a2h migrate` + `a2h resume` for Oracle → Nano.
 - **Oracle LogMiner & SQL Server native CDC** remain marked **experimental** pending live-server verification.
 - Source accounts with limited privileges may hide objects via `information_schema`; run as table/schema owner with required privileges (full privilege check and `--accept-gaps` planned for `v1.7.2`).
 - Concurrent overlapping `migrate`/`resume`/`extract` runs against the same run ID or extract are not yet prevented by a per-run lock; run one instance per run ID / extract.

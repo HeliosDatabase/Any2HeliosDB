@@ -51,13 +51,13 @@ def _target_ok() -> bool:
         return False
 
 
-def _target_edition() -> str:
+def _target_caps():
     from any2heliosdb.config.store import build_target_driver
 
     tgt = build_target_driver(_cfg())
     tgt.connect()
     try:
-        return tgt.probe_capabilities().edition.value
+        return tgt.probe_capabilities()
     finally:
         tgt.close()
 
@@ -199,8 +199,19 @@ def test_cdc_snapshot_then_incremental(tmp_path):
         pytest.skip("Oracle source not reachable")
     if not _target_ok():
         pytest.skip("HeliosDB target not reachable")
-    if _target_edition() == "nano":
-        pytest.skip("CDC apply is n/a on Nano (incomplete ON CONFLICT DO UPDATE; weaker Oracle support)")
+    from any2heliosdb.cdc.engine import _NANO_MIN_CDC_VERSION, _version_tuple
+    from any2heliosdb.constants import Edition
+
+    caps = _target_caps()
+    if caps.edition is Edition.NANO:
+        ver = _version_tuple(caps.server_version)
+        if ver is None or ver < _NANO_MIN_CDC_VERSION:
+            pytest.skip(
+                "CDC apply requires Nano >= {} (detected {!r})".format(
+                    ".".join(map(str, _NANO_MIN_CDC_VERSION)),
+                    caps.server_version or "unknown",
+                )
+            )
     _ensure_sample()
 
     import datetime
