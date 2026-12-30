@@ -47,6 +47,12 @@ def _check_parity(
     connect_both(src, tgt)
     try:
         schema = src.introspect_schema(cfg.source.schema)
+        if not schema.tables:
+            return False, False, False, [
+                "source schema {!r} has 0 tables; refusing cutover".format(
+                    cfg.source.schema or schema.name
+                )
+            ]
         pc = effective_preserve_case(cfg, tgt)
         count_res = run_test_count(src, tgt, schema.tables, pc)
         counts_ok = bool(count_res.passed)

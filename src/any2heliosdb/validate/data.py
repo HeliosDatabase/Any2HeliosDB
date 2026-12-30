@@ -154,23 +154,24 @@ def _table(table: Table, preserve_case: bool) -> str:
     return _quote_table(table.target_name(preserve_case))
 
 
-def _pk_component_key(v: object) -> object:
-    """Reduce one PK component to a collation-STABLE sort key.
+def _pk_component_key(v: object) -> Tuple:
+    """Reduce one PK component to a collation-STABLE, NULL-safe sort key.
 
     Source and target ``ORDER BY`` collate a string PK differently (case/accent
     folding vs raw bytes), so trusting either DB's ordering lets equal rows line up
     out of order and the row-by-row compare false-fails. Reduce a string to its raw
     UTF-8 bytes — a byte order both sides agree on regardless of DB collation, and
     identical to Python's own ``str`` ordering (UTF-8 byte order preserves code-point
-    order), so small-table behaviour is unchanged. Every other type passes through:
-    numbers/dates already order identically on both sides, and bytes are compared as
-    themselves.
+    order), so small-table behaviour is unchanged. ``None`` sorts deterministically
+    before non-NULL values without raising ``TypeError``.
     """
+    if v is None:
+        return (0, b"")
     if isinstance(v, str):
-        return v.encode("utf-8")
+        return (1, v.encode("utf-8"))
     if isinstance(v, (bytes, bytearray, memoryview)):
-        return bytes(v)
-    return v
+        return (1, bytes(v))
+    return (1, v)
 
 
 def _pk_sort_key(row: Sequence[object], pk_idx: Sequence[int]) -> Tuple:

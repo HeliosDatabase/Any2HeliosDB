@@ -297,8 +297,10 @@ def _run_migrate(
     branch_ttl: str = "1h",
     drop_branch: bool = False,
     auto_drop: bool = False,
+    replace_branch: bool = False,
     ai_rewrite: bool = False,
     verify_functional: bool = False,
+    allow_empty: bool = False,
 ) -> None:
     """Shared implementation for `a2h migrate` and `a2h load` (no Typer OptionInfo defaults)."""
     from dataclasses import replace
@@ -317,6 +319,7 @@ def _run_migrate(
             sandbox_branch,
             ttl=branch_ttl,
             drop_branch=bool(drop_branch or auto_drop),
+            replace_branch=bool(replace_branch),
         )
         if sandbox_branch
         else nullcontext((cfg, None))
@@ -336,6 +339,7 @@ def _run_migrate(
                     cfg=run_cfg, manifest_path=manifest_path, run_id=run_id,
                     parallelism=run_cfg.options.parallelism,
                     chunks_per_worker=run_cfg.options.chunks_per_worker,
+                    allow_empty=bool(allow_empty),
                     on_before_drop=_print_drop_plan,
                 )
             except ResumeDriftError as e:
@@ -381,6 +385,10 @@ def _run_migrate(
             if stats.failed_chunks:
                 console.print("[red]error:[/red] {} chunk(s) failed to load — the target is "
                               "INCOMPLETE. Run `a2h status` then `a2h resume`.".format(stats.failed_chunks))
+                raise typer.Exit(code=1)
+            if stats.failed_pks:
+                console.print("[red]error:[/red] {} primary key(s) failed to create — the target "
+                              "is missing integrity constraints.".format(stats.failed_pks))
                 raise typer.Exit(code=1)
             if ai_rewrite and (stats.deferred_routines or stats.deferred_triggers):
                 from .plsql.adapt import adapt_procedural_schema
@@ -449,6 +457,8 @@ def migrate(
     branch_ttl: str = typer.Option("1h", "--branch-ttl", help="Expiring branch lifetime (e.g. '30m', '1h') for --sandbox-branch."),
     drop_branch: bool = typer.Option(False, "--drop-branch/--keep-branch", help="Drop --sandbox-branch automatically when complete (default: keep until TTL)."),
     auto_drop: bool = typer.Option(False, "--auto-drop", hidden=True, help="Alias for --drop-branch."),
+    replace_branch: bool = typer.Option(False, "--replace-branch", help="Allow replacing an existing non-rehearsal branch named by --sandbox-branch."),
+    allow_empty: bool = typer.Option(False, "--allow-empty", help="Permit migrating a schema that contains 0 tables."),
     ai_rewrite: bool = typer.Option(False, "--ai-rewrite", help="Translate & sandbox-verify deferred stored routines/triggers via [llm]."),
     verify_functional: bool = typer.Option(False, "--verify-functional", help="Run CoW ephemeral-branch functional equivalence checks after migration."),
 ) -> None:
@@ -459,6 +469,8 @@ def migrate(
         branch_ttl=branch_ttl,
         drop_branch=drop_branch,
         auto_drop=auto_drop,
+        replace_branch=replace_branch,
+        allow_empty=allow_empty,
         ai_rewrite=ai_rewrite,
         verify_functional=verify_functional,
     )
@@ -472,7 +484,10 @@ def load(config: str = CONFIG_OPT) -> None:
 
 # --- validation --------------------------------------------------------------
 @app.command(name="test")
-def test_(config: str = CONFIG_OPT) -> None:
+def test_(
+    config: str = CONFIG_OPT,
+    allow_empty: bool = typer.Option(False, "--allow-empty", help="Allow passing when 0 tables exist."),
+) -> None:
     """TEST: object-inventory diff (source vs target)."""
     from .config.store import build_source_adapter, build_target_driver, connect_both, load_config
     from .validate.structure import run_test
@@ -483,9 +498,13 @@ def test_(config: str = CONFIG_OPT) -> None:
     tgt = build_target_driver(cfg)
     connect_both(src, tgt)
     try:
-        res = run_test(src.introspect_schema(cfg.source.schema), tgt,
-                       effective_preserve_case(cfg, tgt))
+        schema = src.introspect_schema(cfg.source.schema)
+        if not schema.tables and not allow_empty:
+            _fail("source schema {!r} has 0 tables (pass --allow-empty to permit)".format(
+                cfg.source.schema or schema.name))
+        res = run_test(schema, tgt, effective_preserve_case(cfg, tgt))
         _print_validation(res)
+        console.print("compared {} table(s)".format(len(schema.tables)))
         raise typer.Exit(0 if res.passed else 1)
     finally:
         src.close()
@@ -493,7 +512,10 @@ def test_(config: str = CONFIG_OPT) -> None:
 
 
 @app.command(name="test-count")
-def test_count(config: str = CONFIG_OPT) -> None:
+def test_count(
+    config: str = CONFIG_OPT,
+    allow_empty: bool = typer.Option(False, "--allow-empty", help="Allow passing when 0 tables exist."),
+) -> None:
     """TEST_COUNT: row counts on both sides."""
     from .config.store import build_source_adapter, build_target_driver, connect_both, load_config
     from .validate.counts import run_test_count
@@ -505,8 +527,12 @@ def test_count(config: str = CONFIG_OPT) -> None:
     connect_both(src, tgt)
     try:
         schema = src.introspect_schema(cfg.source.schema)
+        if not schema.tables and not allow_empty:
+            _fail("source schema {!r} has 0 tables (pass --allow-empty to permit)".format(
+                cfg.source.schema or schema.name))
         res = run_test_count(src, tgt, schema.tables, effective_preserve_case(cfg, tgt))
         _print_validation(res)
+        console.print("compared {} table(s)".format(len(schema.tables)))
         raise typer.Exit(0 if res.passed else 1)
     finally:
         src.close()
@@ -517,6 +543,7 @@ def test_count(config: str = CONFIG_OPT) -> None:
 def test_data(
     config: str = CONFIG_OPT,
     sample: int = typer.Option(1000, "--sample", help="Rows per table to compare (0 = all)."),
+    allow_empty: bool = typer.Option(False, "--allow-empty", help="Allow passing when 0 tables exist."),
 ) -> None:
     """TEST_DATA: ordered, sampled row comparison + checksums."""
     from .config.store import build_source_adapter, build_target_driver, connect_both, load_config
@@ -529,13 +556,20 @@ def test_data(
     connect_both(src, tgt)
     failed = False
     try:
-        for t in src.introspect_schema(cfg.source.schema).tables:
+        schema = src.introspect_schema(cfg.source.schema)
+        if not schema.tables and not allow_empty:
+            _fail("source schema {!r} has 0 tables (pass --allow-empty to permit)".format(
+                cfg.source.schema or schema.name))
+        total_rows = 0
+        for t in schema.tables:
             res = run_test_data(src, tgt, t, sample_rows=sample,
                                 max_errors=cfg.options.test_data_max_errors,
                                 batch_size=cfg.options.batch_size,
                                 preserve_case=effective_preserve_case(cfg, tgt))
             _print_validation(res)
+            total_rows += int(res.metrics.get("rows_compared", 0) or 0)
             failed = failed or not res.passed
+        console.print("compared {} table(s), {} row(s)".format(len(schema.tables), total_rows))
         raise typer.Exit(1 if failed else 0)
     finally:
         src.close()
@@ -633,6 +667,7 @@ def diff(
     output: Optional[str] = typer.Option(None, "--output", "-o", help="Write diff report to a file."),
     emit_repair_sql: Optional[str] = typer.Option(None, "--emit-repair-sql", help="Write idempotent SQL repair statements to a file."),
     max_errors: int = typer.Option(50, "--max-errors", help="Maximum drift rows recorded per table."),
+    allow_empty: bool = typer.Option(False, "--allow-empty", help="Allow passing when 0 tables exist."),
 ) -> None:
     """Cross-database parity diff with Markdown/JUnit output and idempotent repair SQL."""
     from .config.store import load_config
@@ -651,6 +686,8 @@ def diff(
         max_errors=max_errors,
         emit_repair_sql=bool(emit_repair_sql),
     )
+    if not rep.tables and not allow_empty:
+        _fail("diff compared 0 tables (pass --allow-empty to permit)")
     renderer = {
         "text": render_diff_text,
         "json": render_diff_json,
@@ -1077,6 +1114,10 @@ def resume(config: str = CONFIG_OPT) -> None:
             console.print("[red]error:[/red] {} chunk(s) still failed after resume — the "
                           "target is INCOMPLETE. Check `a2h status` and resume again "
                           "once the cause is fixed.".format(stats.failed_chunks))
+            raise typer.Exit(code=1)
+        if stats.failed_pks:
+            console.print("[red]error:[/red] {} primary key(s) failed to create after resume — "
+                          "the target is missing integrity constraints.".format(stats.failed_pks))
             raise typer.Exit(code=1)
     finally:
         src.close()

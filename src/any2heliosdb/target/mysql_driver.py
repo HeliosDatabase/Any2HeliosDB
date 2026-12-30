@@ -16,7 +16,19 @@ needs for HeliosDB-Lite).
 """
 from __future__ import annotations
 
+import datetime as _dt
 from typing import Any, Iterable, List, Optional, Sequence, Tuple
+
+
+def _normalize_mysql_value(v: object) -> object:
+    """Convert timezone-aware datetimes to UTC naive for MySQL storage (A2H-X18)."""
+    if isinstance(v, _dt.datetime) and v.tzinfo is not None:
+        return v.astimezone(_dt.timezone.utc).replace(tzinfo=None)
+    return v
+
+
+def _normalize_mysql_row(row: Sequence[object]) -> Tuple[object, ...]:
+    return tuple(_normalize_mysql_value(v) for v in row)
 
 from ..errors import TargetConnectionError
 from .base import CapabilityMatrix, TargetDriver, TargetDsn, detect_edition
@@ -61,6 +73,17 @@ class MySQLTargetDriver(TargetDriver):
                 # as "row absent". Only update_columns reads rowcount for correctness;
                 # the bulk/delete seams return their own materialized counts.
                 client_flag=CLIENT.FOUND_ROWS)
+            # Enforce UTC session timezone and strict sql_mode so zoned timestamps
+            # never shift and oversized strings fail loudly instead of truncating (A2H-X18).
+            with self._conn.cursor() as cur:
+                cur.execute("SET time_zone = '+00:00'")
+                try:
+                    cur.execute(
+                        "SET SESSION sql_mode = "
+                        "'STRICT_TRANS_TABLES,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION'"
+                    )
+                except Exception:  # noqa: BLE001 - older MySQL/MariaDB variants
+                    cur.execute("SET SESSION sql_mode = 'STRICT_TRANS_TABLES'")
         except Exception as e:  # noqa: BLE001
             raise TargetConnectionError(
                 "could not connect to MySQL at {}:{} as {}: {}".format(
@@ -163,7 +186,7 @@ class MySQLTargetDriver(TargetDriver):
         rows: Iterable[Sequence[object]],
         on_conflict_do_nothing: bool = False,
     ) -> int:
-        materialized = [tuple(r) for r in rows]
+        materialized = [_normalize_mysql_row(r) for r in rows]
         if not materialized:
             return 0
         if on_conflict_do_nothing:
@@ -188,7 +211,7 @@ class MySQLTargetDriver(TargetDriver):
         """Idempotently (re)load one chunk: DELETE its range then array-INSERT, in
         a single transaction. Atomic so a crashed/retried chunk never duplicates.
         """
-        materialized = [tuple(r) for r in rows]
+        materialized = [_normalize_mysql_row(r) for r in rows]
         self.conn.begin()
         try:
             with self.conn.cursor() as cur:
@@ -220,7 +243,7 @@ class MySQLTargetDriver(TargetDriver):
         key_idx = [columns.index(k) for k in key_cols]
         by_key: dict = {}
         for r in rows:
-            t = tuple(r)
+            t = _normalize_mysql_row(r)
             by_key[tuple(t[i] for i in key_idx)] = t
         if not by_key:
             return 0
@@ -257,7 +280,7 @@ class MySQLTargetDriver(TargetDriver):
         reliable existence probe.
         """
         set_cols = list(set_cols)
-        materialized = [tuple(r) for r in rows]
+        materialized = [_normalize_mysql_row(r) for r in rows]
         if not materialized or not set_cols:
             return 0
         set_clause = ", ".join("{} = %s".format(mysql_ident(c)) for c in set_cols)

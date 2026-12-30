@@ -282,10 +282,11 @@ def _validation_to_dict(res) -> Dict[str, Any]:
 
 def _stats_to_dict(stats) -> Dict[str, Any]:
     failed = int(stats.failed_chunks)
+    failed_pks = int(getattr(stats, "failed_pks", 0) or 0)
     rows_loaded_run = dict(getattr(stats, "rows_loaded_this_run", None) or {})
     rows_skipped = dict(getattr(stats, "rows_skipped", None) or {})
     return {
-        "ok": failed == 0,
+        "ok": failed == 0 and failed_pks == 0,
         "tables": stats.tables,
         "total_rows": stats.total_rows,
         "total_rows_loaded": sum(rows_loaded_run.values()) if rows_loaded_run else stats.total_rows,
@@ -295,8 +296,9 @@ def _stats_to_dict(stats) -> Dict[str, Any]:
         "rows_skipped": rows_skipped,
         "load_mode": stats.load_mode,
         "failed_chunks": failed,
+        "failed_pks": failed_pks,
         "warnings": list(stats.warnings),
-        "incomplete": failed > 0,
+        "incomplete": failed > 0 or failed_pks > 0,
         "extensions": int(getattr(stats, "extensions", 0)),
         "types": int(getattr(stats, "types", 0)),
         "mviews": int(getattr(stats, "mviews", 0)),

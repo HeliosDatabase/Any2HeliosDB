@@ -320,6 +320,18 @@ class PostgresAdapter(SourceAdapter):
                     "WHERE table_schema=%s", ns)})
                 if names:
                     strategy = "lite_columns"
+            if not names:
+                # Confirm the schema actually exists when pg_namespace is readable,
+                # so a typo (e.g. schema="pubic") fails loudly instead of migrating
+                # 0 tables cleanly (A2H-X23).
+                try:
+                    ns_rows = self._qall(
+                        "SELECT 1 FROM pg_catalog.pg_namespace WHERE nspname=%s", ns
+                    )
+                except Exception:  # noqa: BLE001 - thin/mock servers without pg_namespace
+                    ns_rows = None
+                if ns_rows is not None and len(ns_rows) == 0:
+                    raise ValueError("source schema {!r} does not exist".format(ns))
             # Drop declarative-partition CHILDREN: real PostgreSQL lists them as
             # BASE TABLEs, but the partitioned parent's SELECT already returns all
             # their rows, so migrating both would duplicate the data. No-op on
@@ -1067,6 +1079,22 @@ class PostgresAdapter(SourceAdapter):
         return int(row[0]) if row and row[0] is not None else 0
 
     def numeric_pk_bounds(self, table: Table, pk_col: str):
+        col_kind = None
+        for c in table.columns:
+            if c.name == pk_col:
+                col_kind = c.data_type.kind
+                break
+        if col_kind is not None and col_kind not in (
+            DataTypeKind.SMALLINT,
+            DataTypeKind.INTEGER,
+            DataTypeKind.BIGINT,
+            DataTypeKind.SERIAL,
+            DataTypeKind.BIGSERIAL,
+            DataTypeKind.NUMERIC,
+            DataTypeKind.DECIMAL,
+        ):
+            # PostgreSQL has no min()/max() for uuid, bytea, boolean, etc. (A2H-X08).
+            return None
         ns = table.schema or self.default_schema()
         # Bare (unquoted-when-safe) column + table: HeliosDB returns NULL for a
         # quoted MIN("emp_id"), but resolves the bare form.
@@ -1077,8 +1105,10 @@ class PostgresAdapter(SourceAdapter):
             wrapped = self._maybe_wrap_rls_error(e, table.name)
             if wrapped is not e:
                 raise wrapped from e
-            raise
-        if not row or row[0] is None:
+            # Fall back to a single whole-table chunk rather than aborting after
+            # target tables have already been prepared (A2H-X08).
+            return None
+        if not row or row[0] is None or row[1] is None:
             return None
         try:
             # floor() rather than int() (which truncates toward zero): a negative

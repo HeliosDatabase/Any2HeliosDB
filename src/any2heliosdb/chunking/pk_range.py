@@ -80,6 +80,17 @@ class Chunk:
 def compute_chunks(source, table: Table, target_chunks: int = 4) -> List[Chunk]:
     """Return the chunk list for *table*, aiming for ~*target_chunks* pieces."""
     pk = table.primary_key
+    if pk and pk.columns:
+        null_counter = getattr(source, "count_null_pk_rows", None)
+        if callable(null_counter):
+            null_cnt = int(null_counter(table, pk.columns) or 0)
+            if null_cnt > 0:
+                raise ValueError(
+                    "table '{}' has {} row(s) with NULL in primary key column(s) {}; "
+                    "cannot chunk safely without skipping rows".format(
+                        table.fqn, null_cnt, ", ".join(pk.columns)
+                    )
+                )
     if pk and len(pk.columns) == 1 and target_chunks > 1:
         col = pk.columns[0]
         bounds = source.numeric_pk_bounds(table, col)

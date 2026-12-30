@@ -255,6 +255,15 @@ class SQLiteAdapter(SourceAdapter):
         row = cur.fetchone()
         return int(row[0]) if row else 0
 
+    def count_null_pk_rows(self, table: Table, pk_cols: Sequence[str]) -> int:
+        if not pk_cols:
+            return 0
+        cond = " OR ".join("{} IS NULL".format(_sqlite_q(c)) for c in pk_cols)
+        cur = self.conn.cursor()
+        cur.execute("SELECT COUNT(*) FROM {} WHERE {}".format(_sqlite_q(table.name), cond))
+        row = cur.fetchone()
+        return int(row[0]) if row else 0
+
     def numeric_pk_bounds(self, table: Table, pk_col: str) -> Optional[Tuple[int, int]]:
         col_kind = None
         for c in table.columns:
@@ -272,7 +281,10 @@ class SQLiteAdapter(SourceAdapter):
         row = cur.fetchone()
         if not row or row[0] is None or row[1] is None:
             return None
-        return int(row[0]), int(row[1])
+        try:
+            return int(row[0]), int(row[1])
+        except (TypeError, ValueError):
+            return None
 
     def stream_rows(
         self,

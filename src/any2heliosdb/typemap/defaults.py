@@ -301,23 +301,48 @@ def map_sqlite_type(src: str) -> DataType:
 
 # HeliosDB/PostgreSQL target type-name parser (for DATA_TYPE/MODIFY_TYPE overrides).
 def parse_target_type(spec: str) -> DataType:
-    u = spec.upper().strip()
-    if u.startswith("VARCHAR"):
+    u = " ".join(spec.upper().strip().split())
+    if u.startswith("CHARACTER VARYING"):
+        if _params(u) is None:
+            return DataType.of(K.TEXT)
         return DataType.varchar(_len(u, 255))
+    if u.startswith("VARCHAR"):
+        if _params(u) is None:
+            return DataType.of(K.TEXT)
+        return DataType.varchar(_len(u, 255))
+    if u.startswith("CHARACTER") and not u.startswith("CHARACTER VARYING"):
+        if _params(u) is None:
+            return DataType.char(1)
+        return DataType.char(_len(u, 1))
     if u.startswith("CHAR"):
+        if _params(u) is None:
+            return DataType.char(1)
         return DataType.char(_len(u, 1))
     if u.startswith("NUMERIC"):
+        if _params(u) is None:
+            return DataType(K.NUMERIC)
         p, s = _pscale(u)
         return DataType.numeric(p, s)
     if u.startswith("DECIMAL"):
+        if _params(u) is None:
+            return DataType(K.DECIMAL)
         p, s = _pscale(u)
         return DataType.decimal(p, s)
     base = {
-        "SMALLINT": K.SMALLINT, "INTEGER": K.INTEGER, "INT": K.INTEGER, "BIGINT": K.BIGINT,
-        "REAL": K.REAL, "DOUBLE PRECISION": K.DOUBLE_PRECISION, "TEXT": K.TEXT,
-        "BYTEA": K.BYTEA, "DATE": K.DATE, "TIME": K.TIME, "TIMESTAMP": K.TIMESTAMP,
-        "TIMESTAMPTZ": K.TIMESTAMPTZ, "BOOLEAN": K.BOOLEAN, "JSON": K.JSON, "JSONB": K.JSONB,
-        "UUID": K.UUID, "INTERVAL": K.INTERVAL, "SERIAL": K.SERIAL, "BIGSERIAL": K.BIGSERIAL,
+        "SMALLINT": K.SMALLINT, "INT2": K.SMALLINT,
+        "INTEGER": K.INTEGER, "INT": K.INTEGER, "INT4": K.INTEGER,
+        "BIGINT": K.BIGINT, "INT8": K.BIGINT,
+        "REAL": K.REAL, "FLOAT4": K.REAL,
+        "DOUBLE PRECISION": K.DOUBLE_PRECISION, "FLOAT8": K.DOUBLE_PRECISION,
+        "TEXT": K.TEXT, "BYTEA": K.BYTEA, "DATE": K.DATE,
+        "TIME": K.TIME, "TIME WITHOUT TIME ZONE": K.TIME,
+        "TIME WITH TIME ZONE": K.TIME, "TIMETZ": K.TIME,
+        "TIMESTAMP": K.TIMESTAMP, "TIMESTAMP WITHOUT TIME ZONE": K.TIMESTAMP,
+        "TIMESTAMP WITH TIME ZONE": K.TIMESTAMPTZ, "TIMESTAMPTZ": K.TIMESTAMPTZ,
+        "BOOLEAN": K.BOOLEAN, "BOOL": K.BOOLEAN,
+        "JSON": K.JSON, "JSONB": K.JSONB,
+        "UUID": K.UUID, "INTERVAL": K.INTERVAL,
+        "SERIAL": K.SERIAL, "BIGSERIAL": K.BIGSERIAL,
     }
     if u in base:
         return DataType.of(base[u])

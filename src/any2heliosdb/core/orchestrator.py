@@ -702,6 +702,7 @@ class MigrateStats:
     load_mode: str = ""
     warnings: List[str] = field(default_factory=list)
     failed_chunks: int = 0  # >0 means the data load is INCOMPLETE (not a clean migrate)
+    failed_pks: int = 0     # >0 means deferred/post-load PRIMARY KEY creation failed (A2H-23)
     extensions: int = 0
     types: int = 0
     mviews: int = 0
@@ -926,6 +927,104 @@ def _deploy_trigger_on_pg_target(
     return False, None
 
 
+def _find_existing_non_table_conflicts(
+    target: TargetDriver,
+    dialect: str,
+    views,
+    mviews,
+    routines,
+    tname_fn: Callable[[str], str],
+) -> List[str]:
+    """List existing target views, materialized views, or routines that collide
+    with source objects when ``drop_existing = false`` (A2H-X12)."""
+    if not hasattr(target, "query"):
+        return []
+    conflicts: List[str] = []
+
+    def _esc(s: str) -> str:
+        return s.replace("'", "''")
+
+    view_names = {tname_fn(v.name).split(".")[-1].lower(): v.name for v in views}
+    mview_names = {tname_fn(mv.name).split(".")[-1].lower(): mv.name for mv in mviews}
+    routine_names = {tname_fn(r.name).split(".")[-1].lower(): r.name for r in routines}
+
+    if dialect == "postgres":
+        if view_names or mview_names:
+            try:
+                rows = target.query(
+                    "SELECT c.relname, c.relkind FROM pg_catalog.pg_class c "
+                    "JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
+                    "WHERE n.nspname = current_schema() AND c.relkind IN ('v', 'm')"
+                )
+                for row in rows or ():
+                    if not row or not row[0]:
+                        continue
+                    rn = str(row[0]).lower()
+                    rk = str(row[1] or "").lower()
+                    if rk == "v" and rn in view_names:
+                        conflicts.append("view {}".format(view_names[rn]))
+                    elif rk == "m" and rn in mview_names:
+                        conflicts.append("materialized view {}".format(mview_names[rn]))
+            except Exception:  # noqa: BLE001 - thin/mock target without pg_catalog
+                pass
+        if routine_names:
+            try:
+                rows = target.query(
+                    "SELECT p.proname FROM pg_catalog.pg_proc p "
+                    "JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace "
+                    "WHERE n.nspname = current_schema()"
+                )
+                seen_r = set()
+                for row in rows or ():
+                    if not row or not row[0]:
+                        continue
+                    rn = str(row[0]).lower()
+                    if rn in routine_names and rn not in seen_r:
+                        seen_r.add(rn)
+                        conflicts.append("routine {}".format(routine_names[rn]))
+            except Exception:  # noqa: BLE001
+                pass
+    elif dialect == "mysql":
+        for low, orig in view_names.items():
+            try:
+                rows = target.query(
+                    "SELECT 1 FROM information_schema.views "
+                    "WHERE table_schema = DATABASE() AND LOWER(table_name) = '{}'".format(_esc(low))
+                )
+                if rows:
+                    conflicts.append("view {}".format(orig))
+            except Exception:  # noqa: BLE001
+                pass
+        for low, orig in routine_names.items():
+            try:
+                rows = target.query(
+                    "SELECT 1 FROM information_schema.routines "
+                    "WHERE routine_schema = DATABASE() AND LOWER(routine_name) = '{}'".format(_esc(low))
+                )
+                if rows:
+                    conflicts.append("routine {}".format(orig))
+            except Exception:  # noqa: BLE001
+                pass
+    return sorted(conflicts)
+
+
+def _manifest_backend_for(cfg, manifest_path: str) -> str:
+    from .manifest import SQLITE, detect_backend
+
+    if os.path.exists(manifest_path):
+        return detect_backend(manifest_path)
+    return getattr(getattr(cfg, "options", None), "manifest_backend", SQLITE) or SQLITE
+
+
+def _is_pk_already_exists_error(exc: Exception) -> bool:
+    msg = str(exc).lower()
+    return (
+        "multiple primary keys" in msg
+        or "already exists" in msg
+        or "duplicate key" in msg and "constraint" in msg
+    )
+
+
 def migrate(
     source: SourceAdapter,
     target: TargetDriver,
@@ -941,11 +1040,24 @@ def migrate(
     parallelism: int = 1,
     chunks_per_worker: int = 2,
     do_schema: bool = True,  # False on resume: skip DDL, continue the data load
+    allow_empty: bool = False,  # False: refuse 0-table schemas unless opted in (A2H-X23)
     on_before_drop: Optional[Callable[[str, str, List[Tuple[str, Optional[int]]]], None]] = None,
 ) -> MigrateStats:
     assert_distinct_source_and_target(source, target, source_schema=schema)
     stats = MigrateStats()
     src = source.introspect_schema(schema)
+    if not src.tables and not allow_empty:
+        raise ValueError(
+            "source schema {!r} contains 0 tables (pass --allow-empty to permit)".format(
+                schema or src.name
+            )
+        )
+    if registry is not None and hasattr(registry, "unmatched_modify_type_keys"):
+        unmatched_ovr = registry.unmatched_modify_type_keys(src)
+        if unmatched_ovr:
+            raise ValueError(
+                "unmatched [modify_type] override key(s): {}".format(", ".join(unmatched_ovr))
+            )
     # Probe only if the caller hasn't already (respects a forced capability set).
     if target.capabilities.edition == Edition.UNKNOWN:
         target.probe_capabilities()
@@ -1099,6 +1211,21 @@ def migrate(
                             "DROP SEQUENCE IF EXISTS {}".format(qtable(tname(seq.name))))
                     except Exception:  # noqa: BLE001
                         break
+        else:
+            conflicts = _find_existing_non_table_conflicts(
+                target,
+                dialect,
+                src.views,
+                src_mviews if (not is_oracle and not is_mysql and getattr(caps, "materialized_views", False)) else (),
+                src_routines if (not is_oracle and not is_mysql) else (),
+                tname,
+            )
+            if conflicts:
+                raise RuntimeError(
+                    "refusing to overwrite existing target object(s) with drop_existing=false: {}".format(
+                        ", ".join(conflicts)
+                    )
+                )
 
         if use_tx_ddl:
             target.begin()
@@ -1172,6 +1299,20 @@ def migrate(
                 stats.tables += 1
             if use_tx_ddl:
                 target.commit()
+            if defer_pk and manifest_path and run_id:
+                try:
+                    from .manifest import Manifest
+
+                    deferred_names = [
+                        t.name for t in src.tables if render_primary_key(t, preserve_case)
+                    ]
+                    m = Manifest(manifest_path, backend=_manifest_backend_for(cfg, manifest_path))
+                    try:
+                        m.set_deferred_pk_tables(run_id, deferred_names)
+                    finally:
+                        m.close()
+                except Exception as e:  # noqa: BLE001
+                    stats.warnings.append("persist deferred PK list: {}".format(e))
         except Exception:
             if use_tx_ddl:
                 try:
@@ -1240,18 +1381,56 @@ def migrate(
             stats.rows_loaded_this_run[t.name] = n
 
     # --- post-data DDL: deferred PKs, secondary indexes, FKs, routines, views, mviews, triggers ---
+    resumed_deferred_pks: List[str] = []
+    if not do_schema and manifest_path and run_id and stats.failed_chunks == 0:
+        try:
+            from .manifest import Manifest
+
+            if os.path.exists(manifest_path):
+                m = Manifest(manifest_path, backend=_manifest_backend_for(cfg, manifest_path))
+                try:
+                    resumed_deferred_pks = m.get_deferred_pk_tables(run_id)
+                finally:
+                    m.close()
+        except Exception:  # noqa: BLE001
+            resumed_deferred_pks = []
+
     if use_tx_ddl:
         target.begin()
     try:
+        pk_targets = []
         if defer_pk:
-            for t in src.tables:
+            pk_targets = [t for t in src.tables if render_primary_key(t, preserve_case)]
+        elif resumed_deferred_pks and stats.failed_chunks == 0:
+            wanted = {n.lower() for n in resumed_deferred_pks}
+            pk_targets = [
+                t for t in src.tables
+                if t.name.lower() in wanted and render_primary_key(t, preserve_case)
+            ]
+
+        if pk_targets:
+            for t in pk_targets:
                 pk_stmt = render_primary_key(t, preserve_case)
                 if not pk_stmt:
                     continue
                 try:
                     _exec_optional_ddl(target, pk_stmt, in_txn=use_tx_ddl)
                 except Exception as e:  # noqa: BLE001
+                    if _is_pk_already_exists_error(e):
+                        continue
+                    stats.failed_pks += 1
                     stats.warnings.append("primary key on {}: {}".format(t.name, e))
+            if manifest_path and run_id and stats.failed_chunks == 0 and stats.failed_pks == 0:
+                try:
+                    from .manifest import Manifest
+
+                    m = Manifest(manifest_path, backend=_manifest_backend_for(cfg, manifest_path))
+                    try:
+                        m.set_deferred_pk_tables(run_id, [])
+                    finally:
+                        m.close()
+                except Exception:  # noqa: BLE001
+                    pass
 
         seen_idx: set = set()
         for t in src.tables:
@@ -1306,15 +1485,16 @@ def migrate(
         bool_cols = {c.name for t in src.tables for c in t.columns
                      if c.data_type.kind is DataTypeKind.BOOLEAN}
         for v in _order_views(src.views):
-            try:
-                cascade = "" if is_mysql else " CASCADE"
-                _exec_optional_ddl(
-                    target,
-                    "DROP VIEW IF EXISTS {}{}".format(qtable(tname(v.name)), cascade),
-                    in_txn=use_tx_ddl,
-                )
-            except Exception:  # noqa: BLE001
-                pass
+            if drop_existing:
+                try:
+                    cascade = "" if is_mysql else " CASCADE"
+                    _exec_optional_ddl(
+                        target,
+                        "DROP VIEW IF EXISTS {}{}".format(qtable(tname(v.name)), cascade),
+                        in_txn=use_tx_ddl,
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
             try:
                 view, notes = _portable_view(v, dialect, target.capabilities, bool_cols)
                 for note in notes:
@@ -1327,14 +1507,15 @@ def migrate(
 
         if not is_oracle and not is_mysql and getattr(caps, "materialized_views", False):
             for mv in _order_views(src_mviews):
-                try:
-                    _exec_optional_ddl(
-                        target,
-                        "DROP MATERIALIZED VIEW IF EXISTS {} CASCADE".format(qtable(tname(mv.name))),
-                        in_txn=use_tx_ddl,
-                    )
-                except Exception:  # noqa: BLE001
-                    pass
+                if drop_existing:
+                    try:
+                        _exec_optional_ddl(
+                            target,
+                            "DROP MATERIALIZED VIEW IF EXISTS {} CASCADE".format(qtable(tname(mv.name))),
+                            in_txn=use_tx_ddl,
+                        )
+                    except Exception:  # noqa: BLE001
+                        pass
                 try:
                     pmv, notes = _portable_view(mv, dialect, target.capabilities, bool_cols)
                     for note in notes:

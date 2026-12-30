@@ -347,6 +347,35 @@ class Manifest:
             "AND kind='plan_complete'", (run_id,)).fetchone()
         return bool(row and row[0] == "1")
 
+    def set_deferred_pk_tables(self, run_id: str, table_names: Sequence[str]) -> None:
+        """Persist table names whose PRIMARY KEY creation was deferred until after load (A2H-23)."""
+        import json
+
+        payload = json.dumps(list(table_names))
+        self._db.execute(
+            "INSERT INTO watermarks (run_id, table_fqn, kind, value, captured_at) "
+            "VALUES (?, '__defer_pk__', 'deferred_pk', ?, '') "
+            "ON CONFLICT (run_id, table_fqn) DO UPDATE SET kind=excluded.kind, "
+            "value=excluded.value, captured_at=excluded.captured_at",
+            (run_id, payload),
+        )
+        self._db.commit()
+
+    def get_deferred_pk_tables(self, run_id: str) -> List[str]:
+        """Return table names whose PRIMARY KEY creation was deferred for *run_id*."""
+        import json
+
+        row = self._db.execute(
+            "SELECT value FROM watermarks WHERE run_id=? AND table_fqn='__defer_pk__' "
+            "AND kind='deferred_pk'", (run_id,)).fetchone()
+        if not row or not row[0]:
+            return []
+        try:
+            data = json.loads(row[0])
+            return [str(x) for x in data] if isinstance(data, list) else []
+        except Exception:  # noqa: BLE001
+            return []
+
     def table_has_progress(self, run_id: str, table_fqn: str) -> bool:
         """Whether any chunk of this table left the ``pending`` state.
 

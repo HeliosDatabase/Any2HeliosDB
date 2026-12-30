@@ -42,8 +42,50 @@ def _use_proxy_branch_api(cfg: "ProjectConfig") -> bool:
     )
 
 
+def _existing_branch_label(tgt, branch: str) -> tuple[bool, str | None]:
+    """Return ``(exists, label)`` for *branch* using ``SHOW DATABASE BRANCHES``.
+
+    Returns ``(False, None)`` when the driver does not support ``query`` or the
+    server rejects the listing statement.
+    """
+    if not hasattr(tgt, "query"):
+        return False, None
+    try:
+        rows = tgt.query("SHOW DATABASE BRANCHES")
+    except Exception:  # noqa: BLE001 - server may not expose branch listing
+        return False, None
+    target_low = branch.lower()
+    for row in rows or ():
+        if not row:
+            continue
+        name = str(row[0] or "").strip().lower()
+        if name != target_low:
+            continue
+        # Label may appear in a subsequent column (dict-like or positional tuple).
+        label = None
+        if hasattr(row, "get"):
+            label = row.get("label")
+        elif len(row) >= 2:
+            # Find an exact 'a2h_rehearsal' tag anywhere in the metadata columns
+            # when column ordering varies across server versions.
+            for cell in row[1:]:
+                if cell is not None and str(cell).strip():
+                    val = str(cell).strip()
+                    if val == "a2h_rehearsal":
+                        return True, val
+                    if label is None:
+                        label = val
+        return True, (str(label).strip() if label is not None else None)
+    return False, None
+
+
 def _create_nano_sql_branch(
-    cfg: "ProjectConfig", branch: str, ttl: str, *, ephemeral: bool = False
+    cfg: "ProjectConfig",
+    branch: str,
+    ttl: str,
+    *,
+    ephemeral: bool = False,
+    replace_branch: bool = False,
 ) -> None:
     from ..config.store import build_target_driver
 
@@ -51,10 +93,17 @@ def _create_nano_sql_branch(
     tgt = build_target_driver(boot_cfg)
     tgt.connect()
     try:
-        try:
-            tgt.execute("DROP DATABASE BRANCH IF EXISTS {}".format(branch))
-        except Exception:  # noqa: BLE001 - best effort pre-clean
-            pass
+        exists, label = _existing_branch_label(tgt, branch)
+        if exists and label != "a2h_rehearsal" and not replace_branch:
+            raise ConfigError(
+                "refusing to drop existing branch {!r} (label={!r}); "
+                "use a different name or pass --replace-branch".format(branch, label)
+            )
+        if (not exists) or label == "a2h_rehearsal" or replace_branch:
+            try:
+                tgt.execute("DROP DATABASE BRANCH IF EXISTS {}".format(branch))
+            except Exception:  # noqa: BLE001 - best effort pre-clean
+                pass
         if ephemeral:
             try:
                 tgt.execute("CREATE EPHEMERAL DATABASE BRANCH {} FROM main".format(branch))
@@ -91,6 +140,7 @@ def sandbox_branch_session(
     ttl: str = "1h",
     drop_branch: bool = False,
     ephemeral: bool = False,
+    replace_branch: bool = False,
 ) -> Iterator[tuple["ProjectConfig", SandboxBranchInfo]]:
     """Create an isolated HeliosDB branch and yield a branch-bound :class:`ProjectConfig`.
 
@@ -99,6 +149,10 @@ def sandbox_branch_session(
     ``CREATE DATABASE BRANCH ... WITH (expires_in = ...)`` + ``USE BRANCH``.
     """
     branch = validate_branch_ident(branch_name)
+    if branch.strip().lower() == "main":
+        raise ConfigError(
+            "refusing to use 'main' as --sandbox-branch; specify an isolated rehearsal branch name"
+        )
     valid_ttl = validate_branch_ttl(ttl)
 
     if _use_proxy_branch_api(cfg):
@@ -133,7 +187,9 @@ def sandbox_branch_session(
                 )
             ) from exc
 
-    _create_nano_sql_branch(cfg, branch, valid_ttl, ephemeral=ephemeral)
+    _create_nano_sql_branch(
+        cfg, branch, valid_ttl, ephemeral=ephemeral, replace_branch=replace_branch
+    )
     branched_cfg = replace(cfg, target=replace(cfg.target, branch=branch))
     info = SandboxBranchInfo(
         branch=branch,

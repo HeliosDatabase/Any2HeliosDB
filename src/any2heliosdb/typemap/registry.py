@@ -65,12 +65,21 @@ class TypeRegistry:
         column: Optional[str] = None,
         schema: Optional[str] = None,
     ) -> ResolvedType:
-        # 1) per-column MODIFY_TYPE (highest precedence)
+        # 1) per-column MODIFY_TYPE (highest precedence); accept both
+        #    schema.table.column and short table.column forms.
         ckey = self._column_key(table, column, schema)
         if ckey and ckey in self._modify_type:
             return ResolvedType(
                 parse_target_type(self._modify_type[ckey]), Provenance.MODIFY_TYPE, source_type
             )
+        if table and column:
+            short_key = self._column_key(table, column, None)
+            if short_key and short_key in self._modify_type:
+                return ResolvedType(
+                    parse_target_type(self._modify_type[short_key]),
+                    Provenance.MODIFY_TYPE,
+                    source_type,
+                )
         # 2) global DATA_TYPE remap by source type name (match on base name)
         base = source_type.upper().strip()
         base_name = base.split("(")[0].strip()
@@ -81,3 +90,16 @@ class TypeRegistry:
                 )
         # 3) default dialect mapping
         return ResolvedType(self._mapper(source_type), Provenance.DEFAULT, source_type)
+
+    def unmatched_modify_type_keys(self, schema) -> list:
+        """Return registered MODIFY_TYPE keys that match no column in *schema*."""
+        if not self._modify_type:
+            return []
+        known = set()
+        for t in getattr(schema, "tables", ()) or ():
+            t_schema = getattr(t, "schema", None) or getattr(schema, "name", None)
+            for c in getattr(t, "columns", ()) or ():
+                known.add("{}.{}".format(t.name.lower(), c.name.lower()))
+                if t_schema:
+                    known.add("{}.{}.{}".format(str(t_schema).lower(), t.name.lower(), c.name.lower()))
+        return sorted(k for k in self._modify_type if k not in known)
