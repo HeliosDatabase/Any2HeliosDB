@@ -335,6 +335,22 @@ class NanoEmbeddedDriver(TargetDriver):
             if not attempt("RESET bulk_load_mode"):
                 attempt("SET bulk_load_mode = false")
 
+        # Verify real multi-statement BEGIN/ROLLBACK atomicity on the embedded DB.
+        tx_tbl = prefix + "tx"
+        attempt("DROP TABLE IF EXISTS {}".format(tx_tbl))
+        if attempt("CREATE TABLE {} (id int PRIMARY KEY)".format(tx_tbl)):
+            try:
+                if attempt("BEGIN") and attempt("INSERT INTO {} (id) VALUES (1)".format(tx_tbl)):
+                    attempt("ROLLBACK")
+                    rows = self.query("SELECT count(*) FROM {}".format(tx_tbl))
+                    if rows and int(rows[0][0]) == 0:
+                        cm.multi_statement_txn = True
+                else:
+                    attempt("ROLLBACK")
+            except Exception:  # noqa: BLE001
+                attempt("ROLLBACK")
+        attempt("DROP TABLE IF EXISTS {}".format(tx_tbl))
+
         cm.accepts = {
             "version": cm.has_version_function,
             "gen_random_uuid": cm.gen_random_uuid,
@@ -422,13 +438,28 @@ class NanoEmbeddedDriver(TargetDriver):
         return self.query("SELECT {} FROM {}".format(cols, quote_table(target_table)))
 
     def begin(self) -> None:
+        with self._lock:
+            try:
+                self.db.execute("BEGIN")
+            except Exception:  # noqa: BLE001 - older wheels / mocks without SQL txns
+                pass
         self._in_txn = True
 
     def commit(self) -> None:
+        with self._lock:
+            try:
+                self.db.execute("COMMIT")
+            except Exception:  # noqa: BLE001
+                pass
         self._in_txn = False
         self._flush()
 
     def rollback(self) -> None:
+        with self._lock:
+            try:
+                self.db.execute("ROLLBACK")
+            except Exception:  # noqa: BLE001
+                pass
         self._in_txn = False
 
     def _flush(self) -> None:

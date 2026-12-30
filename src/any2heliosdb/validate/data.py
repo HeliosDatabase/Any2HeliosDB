@@ -17,6 +17,7 @@ from __future__ import annotations
 import datetime as _dt
 import hashlib
 import heapq
+import re
 from decimal import Decimal, InvalidOperation
 from typing import Iterable, List, Optional, Sequence, Tuple
 
@@ -31,6 +32,9 @@ from .model import ValidationResult, ValidationType
 # distinct field boundaries cannot collide (e.g. ["a", "b"] vs ["a|b"]).
 _NULL_SENTINEL = "\x00\\N\x00"
 _FIELD_SEP = "\x01"
+_ISO_TZ_TS_RE = re.compile(
+    r"^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$"
+)
 
 
 def _pg_array_literal(seq: Sequence[object]) -> str:
@@ -112,6 +116,15 @@ def _render(v: object) -> str:
         if v.tzinfo is not None:
             v = v.astimezone(_dt.timezone.utc).replace(tzinfo=None)
         return "\x00TS\x00" + v.isoformat(sep=" ")
+    if isinstance(v, str) and _ISO_TZ_TS_RE.match(v):
+        # Embedded drivers may return TIMESTAMPTZ values as ISO-8601 strings
+        # (e.g. '2026-10-01T12:01:00+00:00') while sources yield datetime objects.
+        try:
+            iso = v[:-1] + "+00:00" if v.endswith("Z") else v
+            dt = _dt.datetime.fromisoformat(iso).astimezone(_dt.timezone.utc).replace(tzinfo=None)
+            return "\x00TS\x00" + dt.isoformat(sep=" ")
+        except ValueError:
+            pass
     if isinstance(v, (list, tuple)):
         # An ARRAY source column (a2h maps it to TEXT on the target, where it is
         # stored as the PG array literal). Render the native list the same way so

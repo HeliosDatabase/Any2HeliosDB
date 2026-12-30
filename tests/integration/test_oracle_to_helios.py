@@ -169,7 +169,7 @@ def test_resumable_migrate_then_resume_no_duplicates(tmp_path):
     tgt.connect()
     try:
         migrate(src, tgt, schema="HR", registry=build_type_registry(cfg),
-                cfg=cfg, manifest_path=manifest_path, run_id=run_id, parallelism=2)
+                drop_existing=True, cfg=cfg, manifest_path=manifest_path, run_id=run_id, parallelism=2)
         schema = src.introspect_schema("HR")
         assert run_test_count(src, tgt, schema.tables).passed, "counts wrong after migrate"
 
