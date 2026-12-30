@@ -102,7 +102,7 @@ def test_oracle_to_helios_migrate_and_validate():
     src.connect()
     tgt.connect()
     try:
-        stats = migrate(src, tgt, schema="HR", registry=build_type_registry(cfg))
+        stats = migrate(src, tgt, schema="HR", registry=build_type_registry(cfg), drop_existing=True)
         assert stats.tables == 2
         assert stats.total_rows == 8
 
@@ -220,7 +220,7 @@ def test_cdc_snapshot_then_incremental(tmp_path):
     src.connect()
     tgt.connect()
     try:
-        migrate(src, tgt, schema="HR", registry=build_type_registry(cfg))
+        migrate(src, tgt, schema="HR", registry=build_type_registry(cfg), drop_existing=True)
         # snapshot capture + idempotent apply over already-migrated data
         run_extract(cfg, "it")
         run_replicat(cfg, "it")

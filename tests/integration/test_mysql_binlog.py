@@ -71,7 +71,7 @@ def test_mysql_binlog_cdc(tmp_path):
     src.connect()
     tgt.connect()
     try:
-        migrate(src, tgt, schema="hr", registry=build_type_registry(cfg))
+        migrate(src, tgt, schema="hr", registry=build_type_registry(cfg), drop_existing=True)
         run_extract(cfg, "b1")  # anchor the binlog position (+ set FULL metadata)
 
         mc = pymysql.connect(host=MYSQL_HOST, port=MYSQL_PORT, user=MYSQL_USER,

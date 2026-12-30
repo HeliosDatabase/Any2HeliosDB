@@ -94,7 +94,7 @@ def test_mssql_to_helios_migrate_and_validate():
     src.connect()
     tgt.connect()
     try:
-        stats = migrate(src, tgt, schema="dbo", registry=build_type_registry(cfg))
+        stats = migrate(src, tgt, schema="dbo", registry=build_type_registry(cfg), drop_existing=True)
         assert stats.tables == 2
         assert stats.total_rows == 8
 

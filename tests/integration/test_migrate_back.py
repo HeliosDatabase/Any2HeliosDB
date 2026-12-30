@@ -162,7 +162,7 @@ def test_oracle_to_mysql_migrate_and_validate():
     src.connect()
     tgt.connect()
     try:
-        stats = migrate(src, tgt, schema="HR", registry=build_type_registry(cfg))
+        stats = migrate(src, tgt, schema="HR", registry=build_type_registry(cfg), drop_existing=True)
         assert stats.tables == 2
         assert stats.total_rows == 8
         assert stats.load_mode == "insert"  # MySQL has no COPY
@@ -211,7 +211,7 @@ def test_helios_to_mysql_migrate_back():
     s.connect()
     t.connect()
     try:
-        st = migrate(s, t, schema="HR", registry=build_type_registry(o2h))
+        st = migrate(s, t, schema="HR", registry=build_type_registry(o2h), drop_existing=True)
         assert st.total_rows == 8
     finally:
         s.close()
@@ -226,7 +226,7 @@ def test_helios_to_mysql_migrate_back():
     tgt.connect()
     try:
         assert getattr(tgt, "dialect", None) == "mysql"
-        stats = migrate(src, tgt, schema="public", registry=build_type_registry(h2m))
+        stats = migrate(src, tgt, schema="public", registry=build_type_registry(h2m), drop_existing=True)
         assert stats.tables == 2
         assert stats.total_rows == 8
 
